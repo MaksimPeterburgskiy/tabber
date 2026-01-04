@@ -1,0 +1,1123 @@
+import {
+    IconChevronRight,
+    IconDeviceFloppy,
+    IconExternalLink,
+    IconFolder,
+    IconPencil,
+    IconLink,
+    IconLinkOff,
+    IconPlus,
+    IconRestore,
+    IconSettings,
+    IconTrash,
+    IconWindowMaximize,
+} from "@tabler/icons-react";
+import React, { useEffect, useState } from "react";
+
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+    createTabGroupSnapshot,
+    createEmptyLinkedTabGroupInNewWindow,
+    createWorkspace,
+    deleteTabGroupSnapshot,
+    deleteTabGroup,
+    deleteWorkspace,
+    getNextTabGroupName,
+    linkWindowToTabGroup,
+    openTabGroup,
+    openWorkspace,
+    restoreTabGroupFromSnapshot,
+    saveCurrentWindow,
+    updateWorkspace,
+    useTabEntries,
+    useTabGroup,
+    useTabGroups,
+    useWorkspaces,
+    useAppSettings,
+    useWorkspaceVisits,
+    type TabGroupRecord,
+    type WorkspaceRecord,
+    useTabGroupSnapshots,
+    unlinkWindowByBrowserId,
+    useWindowMapping,
+    useWindowMappingByBrowserId,
+} from "@/lib";
+import { cn } from "@/lib/utils";
+import { SettingsPanel } from "./SettingsPanel";
+
+interface CurrentTab {
+  id: number;
+  title: string;
+  url: string;
+  favIconUrl?: string;
+  pinned: boolean;
+}
+
+// Error Boundary to catch React render errors
+class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; error: Error | null }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
+    console.error("React Error Boundary caught an error:", error, errorInfo);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="dark min-h-screen bg-background p-6">
+          <div className="mx-auto max-w-4xl">
+            <h1 className="text-2xl font-bold text-destructive mb-4">Something went wrong</h1>
+            <pre className="p-4 bg-muted rounded-lg text-sm overflow-auto">
+              {this.state.error?.message}\n{this.state.error?.stack}
+            </pre>
+            <button
+              className="mt-4 px-4 py-2 bg-primary text-primary-foreground rounded"
+              onClick={() => window.location.reload()}
+            >
+              Reload
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function App() {
+  return (
+    <ErrorBoundary>
+      <AppContent />
+    </ErrorBoundary>
+  );
+}
+
+function AppContent() {
+  const [activeView, setActiveView] = useState<"dashboard" | "settings">("dashboard");
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
+  const [showSaveSession, setShowSaveSession] = useState(false);
+  const [saveSessionWorkspaceId, setSaveSessionWorkspaceId] = useState<string | null>(null);
+  const [currentTabs, setCurrentTabs] = useState<CurrentTab[]>([]);
+  const [currentWindowId, setCurrentWindowId] = useState<number | null>(null);
+  const [isCreatingWorkspace, setIsCreatingWorkspace] = useState(false);
+  const [newWorkspaceName, setNewWorkspaceName] = useState("");
+
+  const workspaces = useWorkspaces();
+  const selectedGroups = useTabGroups(selectedWorkspaceId ?? undefined);
+  const selectedWorkspace = workspaces?.find((w) => w.id === selectedWorkspaceId);
+  const saveSessionWorkspace = workspaces?.find((w) => w.id === saveSessionWorkspaceId);
+  const windowMapping = useWindowMappingByBrowserId(currentWindowId ?? undefined);
+  const linkedGroup = useTabGroup(windowMapping?.groupId);
+
+  useEffect(() => {
+    loadCurrentTabs();
+  }, []);
+
+  // Auto-select first workspace when workspaces load and none selected
+  useEffect(() => {
+    if (workspaces && workspaces.length > 0 && !selectedWorkspaceId) {
+      setSelectedWorkspaceId(workspaces[0].id);
+    }
+  }, [workspaces, selectedWorkspaceId]);
+
+  useEffect(() => {
+    if (!showSaveSession) return;
+    if (!saveSessionWorkspaceId) return;
+    if (!workspaces) return;
+    if (saveSessionWorkspace) return;
+    setShowSaveSession(false);
+    setSaveSessionWorkspaceId(null);
+  }, [showSaveSession, saveSessionWorkspaceId, workspaces, saveSessionWorkspace]);
+
+  async function loadCurrentTabs() {
+    const currentWindow = await browser.windows.getCurrent();
+    if (currentWindow.id) {
+      setCurrentWindowId(currentWindow.id);
+      const tabs = await browser.tabs.query({ windowId: currentWindow.id });
+      setCurrentTabs(
+        tabs
+          .filter((tab) => tab.id !== undefined && tab.url)
+          .filter((tab) => {
+            const url = tab.url || "";
+            return (
+              !url.startsWith("chrome://") &&
+              !url.startsWith("chrome-extension://") &&
+              !url.startsWith("about:") &&
+              !url.startsWith("moz-extension://")
+            );
+          })
+          .map((tab) => ({
+            id: tab.id!,
+            title: tab.title || "Untitled",
+            url: tab.url || "",
+            favIconUrl: tab.favIconUrl,
+            pinned: tab.pinned || false,
+          }))
+      );
+    }
+  }
+
+  async function handleCreateWorkspace() {
+    if (!newWorkspaceName.trim()) return;
+    const ws = await createWorkspace(newWorkspaceName.trim());
+    setNewWorkspaceName("");
+    setIsCreatingWorkspace(false);
+    if (ws) {
+      setSelectedWorkspaceId(ws.id);
+    }
+  }
+
+  async function handleDeleteWorkspace(ws: WorkspaceRecord) {
+    if (confirm(`Delete workspace "${ws.name}" and all its tab groups?`)) {
+      await deleteWorkspace(ws.id);
+      if (selectedWorkspaceId === ws.id) {
+        const remaining = workspaces?.filter((w) => w.id !== ws.id);
+        setSelectedWorkspaceId(remaining && remaining.length > 0 ? remaining[0].id : null);
+      }
+    }
+  }
+
+  const isLinked = windowMapping?.isLinked === true && !!linkedGroup;
+
+  useEffect(() => {
+    if (!currentWindowId) return;
+
+    if (!isLinked) {
+      document.title = "Tabber · Unlinked";
+      return;
+    }
+
+    document.title = `Tabber · ${linkedGroup?.name ?? "Linked"} · Linked`;
+  }, [currentWindowId, isLinked, linkedGroup?.name]);
+
+  return (
+    <div className="dark flex h-screen bg-background">
+      {/* Left Sidebar - Workspaces List */}
+      <aside className="w-64 flex-shrink-0 border-r border-border bg-sidebar flex flex-col">
+        {/* Sidebar Header */}
+        <div className="p-4 border-b border-sidebar-border">
+          <h1 className="text-xl font-bold tracking-tight bg-gradient-to-r from-foreground to-primary bg-clip-text text-transparent">
+            Tabber
+          </h1>
+          <p className="text-xs text-muted-foreground">Your tabs, organized</p>
+          <SessionStatusBadge isLinked={isLinked} linkedGroupName={linkedGroup?.name} />
+        </div>
+
+        {/* New Workspace Button */}
+        <div className="p-2">
+          {isCreatingWorkspace ? (
+            <div className="flex flex-col gap-2 p-2 rounded-lg bg-sidebar-accent">
+              <Input
+                value={newWorkspaceName}
+                onChange={(e) => setNewWorkspaceName(e.target.value)}
+                placeholder="Workspace name..."
+                autoFocus
+                className="h-8 text-sm"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleCreateWorkspace();
+                  if (e.key === "Escape") {
+                    setIsCreatingWorkspace(false);
+                    setNewWorkspaceName("");
+                  }
+                }}
+              />
+              <div className="flex gap-1">
+                <Button size="sm" className="flex-1 h-7 text-xs" onClick={handleCreateWorkspace}>
+                  Create
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => {
+                    setIsCreatingWorkspace(false);
+                    setNewWorkspaceName("");
+                  }}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Button
+              variant="ghost"
+              className="w-full justify-start gap-2 text-muted-foreground hover:text-foreground"
+              onClick={() => setIsCreatingWorkspace(true)}
+            >
+              <IconPlus className="size-4" />
+              New Workspace
+            </Button>
+          )}
+        </div>
+
+        {/* Workspaces List */}
+        <nav className="flex-1 overflow-y-auto p-2 space-y-1">
+          {workspaces === undefined ? (
+            <div className="flex items-center justify-center py-8 text-muted-foreground text-sm">
+              Loading...
+            </div>
+          ) : workspaces.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-8 text-center px-4">
+              <IconFolder className="size-8 text-muted-foreground/50 mb-2" />
+              <p className="text-sm text-muted-foreground">No workspaces yet</p>
+              <p className="text-xs text-muted-foreground/70">Create one to get started</p>
+            </div>
+          ) : (
+            workspaces.map((workspace) => (
+              <SidebarWorkspaceItem
+                key={workspace.id}
+                workspace={workspace}
+                isSelected={selectedWorkspaceId === workspace.id}
+                onSelect={() => {
+                  setActiveView("dashboard");
+                  setSelectedWorkspaceId(workspace.id);
+                }}
+                onDelete={() => handleDeleteWorkspace(workspace)}
+              />
+            ))
+          )}
+        </nav>
+
+        {/* Sidebar Footer */}
+        <div className="p-2 border-t border-sidebar-border">
+          <Button
+            variant="ghost"
+            className={cn(
+              "w-full justify-start gap-2 text-muted-foreground hover:text-foreground",
+              activeView === "settings" && "bg-sidebar-accent text-sidebar-accent-foreground"
+            )}
+            onClick={() => {
+              setShowSaveSession(false);
+              setSaveSessionWorkspaceId(null);
+              setActiveView("settings");
+            }}
+          >
+            <IconSettings className="size-4" />
+            Settings
+          </Button>
+        </div>
+      </aside>
+
+      {/* Main Content - Tab Groups */}
+      <main className="flex-1 overflow-y-auto">
+        {activeView === "settings" ? (
+          <SettingsPanel onBack={() => setActiveView("dashboard")} />
+        ) : showSaveSession && currentWindowId && saveSessionWorkspace ? (
+          <SaveSessionView
+            currentTabs={currentTabs}
+            currentWindowId={currentWindowId}
+            workspace={saveSessionWorkspace}
+            onBack={() => {
+              setShowSaveSession(false);
+              setSaveSessionWorkspaceId(null);
+            }}
+            onSaved={() => {
+              setShowSaveSession(false);
+              setSaveSessionWorkspaceId(null);
+            }}
+          />
+        ) : selectedWorkspace ? (
+          <WorkspaceDetailPanel
+            workspace={selectedWorkspace}
+            groups={selectedGroups}
+            currentWindowId={currentWindowId}
+            linkedGroupId={isLinked ? windowMapping?.groupId : undefined}
+            onOpenWorkspace={async () => {
+              try {
+                await openWorkspace(selectedWorkspace.id, {
+                  link: true,
+                  reuseWindowId: currentWindowId ?? undefined,
+                });
+              } catch (err) {
+                console.error("Failed to open workspace:", err);
+              }
+            }}
+            onCreateGroup={async () => {
+              await createEmptyLinkedTabGroupInNewWindow({
+                workspaceId: selectedWorkspace.id,
+              });
+            }}
+            onSaveSession={async () => {
+              setSaveSessionWorkspaceId(selectedWorkspace.id);
+              await loadCurrentTabs();
+              setShowSaveSession(true);
+            }}
+            onOpenGroup={async (group) => {
+              try {
+                await openTabGroup(group.id, {
+                  link: true,
+                  reuseWindowId: currentWindowId ?? undefined,
+                });
+              } catch (err) {
+                console.error("Failed to open group:", err);
+              }
+            }}
+            onDeleteGroup={async (group) => {
+              if (confirm(`Delete tab group "${group.name}"?`)) {
+                await deleteTabGroup(group.id);
+              }
+            }}
+            onLinkGroup={async (group) => {
+              if (!currentWindowId) return;
+              await linkWindowToTabGroup(currentWindowId, group.id);
+            }}
+          />
+        ) : (
+          <div className="flex flex-col items-center justify-center h-full text-center p-8">
+            <IconFolder className="size-16 text-muted-foreground/30 mb-4" />
+            <p className="text-lg font-medium text-muted-foreground">Select a workspace</p>
+            <p className="text-sm text-muted-foreground/70">
+              Choose a workspace from the sidebar or create a new one
+            </p>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+// ============================================
+// Session Status Badge (sidebar header)
+// ============================================
+
+function SessionStatusBadge(props: { isLinked: boolean; linkedGroupName: string | undefined }) {
+  if (props.isLinked) {
+    return (
+      <div className="flex items-center gap-1.5 mt-2">
+        <div className="size-2 rounded-full bg-emerald-500 animate-pulse" />
+        <p className="text-xs text-emerald-400 font-medium truncate">
+          Linked: {props.linkedGroupName ?? "…"}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-1.5 mt-2">
+      <div className="size-2 rounded-full bg-amber-500" />
+      <p className="text-xs text-muted-foreground">Unlinked</p>
+    </div>
+  );
+}
+
+// ============================================
+// Sidebar Workspace Item
+// ============================================
+
+interface SidebarWorkspaceItemProps {
+  workspace: WorkspaceRecord;
+  isSelected: boolean;
+  onSelect: () => void;
+  onDelete: () => void;
+}
+
+function SidebarWorkspaceItem({
+  workspace,
+  isSelected,
+  onSelect,
+  onDelete,
+}: SidebarWorkspaceItemProps) {
+  return (
+    <div
+      className={cn(
+        "group flex items-center gap-2 px-2 py-2 rounded-lg cursor-pointer transition-colors",
+        isSelected
+          ? "bg-sidebar-accent text-sidebar-accent-foreground"
+          : "text-sidebar-foreground hover:bg-sidebar-accent/50"
+      )}
+      onClick={onSelect}
+    >
+      <div
+        className="flex size-8 items-center justify-center rounded-md text-sm font-semibold text-primary-foreground flex-shrink-0"
+        style={{ backgroundColor: workspace.color || "hsl(var(--primary))" }}
+      >
+        {workspace.icon || workspace.name.charAt(0).toUpperCase()}
+      </div>
+      <div className="flex-1 min-w-0">
+        <p className="text-sm font-medium truncate">{workspace.name}</p>
+        <p className="text-xs text-muted-foreground truncate">
+          {formatDate(workspace.createdAt)}
+        </p>
+      </div>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        onClick={(e) => {
+          e.stopPropagation();
+          onDelete();
+        }}
+        title="Delete workspace"
+        className="opacity-0 group-hover:opacity-100 text-destructive hover:text-destructive h-6 w-6"
+      >
+        <IconTrash className="size-3" />
+      </Button>
+    </div>
+  );
+}
+
+// ============================================
+// Workspace Detail Panel (Main Content)
+// ============================================
+
+interface WorkspaceDetailPanelProps {
+  workspace: WorkspaceRecord;
+  groups: TabGroupRecord[] | undefined;
+  currentWindowId: number | null;
+  linkedGroupId: string | undefined;
+  onOpenWorkspace: () => void;
+  onCreateGroup: () => void;
+  onSaveSession: () => void;
+  onOpenGroup: (group: TabGroupRecord) => void;
+  onDeleteGroup: (group: TabGroupRecord) => void;
+  onLinkGroup: (group: TabGroupRecord) => void;
+}
+
+function WorkspaceDetailPanel({
+  workspace,
+  groups,
+  currentWindowId,
+  linkedGroupId,
+  onOpenWorkspace,
+  onCreateGroup,
+  onSaveSession,
+  onOpenGroup,
+  onDeleteGroup,
+  onLinkGroup,
+}: WorkspaceDetailPanelProps) {
+  const [isEditingWorkspaceName, setIsEditingWorkspaceName] = useState(false);
+  const [workspaceNameDraft, setWorkspaceNameDraft] = useState(workspace.name);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const appSettings = useAppSettings();
+  const visits = useWorkspaceVisits({ workspaceId: workspace.id, query: historyQuery, limit: 30 });
+
+  useEffect(() => {
+    setIsEditingWorkspaceName(false);
+    setWorkspaceNameDraft(workspace.name);
+  }, [workspace.id, workspace.name]);
+
+  async function commitWorkspaceName() {
+    const nextName = workspaceNameDraft.trim();
+    if (!nextName) {
+      setIsEditingWorkspaceName(false);
+      setWorkspaceNameDraft(workspace.name);
+      return;
+    }
+
+    await updateWorkspace(workspace.id, { name: nextName });
+    setIsEditingWorkspaceName(false);
+  }
+
+  return (
+    <div className="p-6 h-full flex flex-col min-h-0">
+      {/* Workspace Header */}
+      <div className="flex items-center justify-between mb-6">
+        <div className="flex items-center gap-3">
+          <div
+            className="flex size-12 items-center justify-center rounded-xl text-xl font-bold text-primary-foreground"
+            style={{ backgroundColor: workspace.color || "hsl(var(--primary))" }}
+          >
+            {workspace.icon || workspace.name.charAt(0).toUpperCase()}
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              {isEditingWorkspaceName ? (
+                <Input
+                  value={workspaceNameDraft}
+                  onChange={(e) => setWorkspaceNameDraft(e.target.value)}
+                  autoFocus
+                  className="h-9 text-lg font-semibold max-w-sm"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void commitWorkspaceName();
+                    if (e.key === "Escape") {
+                      setIsEditingWorkspaceName(false);
+                      setWorkspaceNameDraft(workspace.name);
+                    }
+                  }}
+                />
+              ) : (
+                <h2 className="text-2xl font-bold text-foreground">{workspace.name}</h2>
+              )}
+
+              {isEditingWorkspaceName ? (
+                <div className="flex items-center gap-1">
+                  <Button
+                    size="sm"
+                    className="h-8"
+                    onClick={() => void commitWorkspaceName()}
+                    disabled={!workspaceNameDraft.trim()}
+                    title="Save name"
+                  >
+                    Save
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-8"
+                    onClick={() => {
+                      setIsEditingWorkspaceName(false);
+                      setWorkspaceNameDraft(workspace.name);
+                    }}
+                    title="Cancel"
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => setIsEditingWorkspaceName(true)}
+                  title="Edit workspace name"
+                >
+                  <IconPencil className="size-4" />
+                </Button>
+              )}
+            </div>
+            <p className="text-sm text-muted-foreground">
+              {groups?.length || 0} tab group{groups?.length !== 1 ? "s" : ""} · Created {formatDate(workspace.createdAt)}
+            </p>
+          </div>
+        </div>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={onCreateGroup}>
+            <IconPlus className="size-4" />
+            New Group
+          </Button>
+          <Button variant="outline" onClick={onSaveSession}>
+            <IconDeviceFloppy className="size-4" />
+            Save Session
+          </Button>
+          <Button onClick={onOpenWorkspace}>
+            <IconExternalLink className="size-4" />
+            Open All
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 flex-1 min-h-0">
+        {/* Tab Groups */}
+        <div className="min-h-0 flex flex-col">
+          {groups === undefined ? (
+            <div className="flex-1 flex items-center justify-center py-12 text-muted-foreground">
+              Loading tab groups...
+            </div>
+          ) : groups.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center py-16 text-center">
+              <IconWindowMaximize className="size-16 text-muted-foreground/30 mb-4" />
+              <p className="text-lg font-medium text-muted-foreground">No tab groups yet</p>
+              <p className="text-sm text-muted-foreground/70">
+                Save a session to this workspace to add tab groups
+              </p>
+            </div>
+          ) : (
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
+              {groups.map((group) => (
+                <TabGroupCard
+                  key={group.id}
+                  group={group}
+                  isLinkedToCurrentWindow={linkedGroupId === group.id}
+                  currentWindowId={currentWindowId}
+                  isCurrentWindowLinked={!!linkedGroupId}
+                  onOpen={() => onOpenGroup(group)}
+                  onDelete={() => onDeleteGroup(group)}
+                  onLink={() => onLinkGroup(group)}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Workspace History */}
+        <div className="min-h-0 flex flex-col">
+          <div className="flex items-end justify-between gap-4 mb-3">
+            <div>
+              <h3 className="text-lg font-semibold text-foreground">History</h3>
+              <p className="text-sm text-muted-foreground">
+                Visited pages (last {appSettings?.historyRetentionDays ?? 30} days)
+              </p>
+            </div>
+            <Input
+              value={historyQuery}
+              onChange={(e) => setHistoryQuery(e.target.value)}
+              placeholder="Search history..."
+              className="max-w-xs"
+            />
+          </div>
+
+          {visits === undefined ? (
+            <div className="text-sm text-muted-foreground">Loading history...</div>
+          ) : visits.length === 0 ? (
+            <div className="text-sm text-muted-foreground">No history yet.</div>
+          ) : (
+            <div className="flex-1 min-h-0 rounded-lg border bg-card overflow-hidden">
+              <div className="h-full overflow-y-auto">
+                {visits.map((v) => (
+                  <a
+                    key={v.id}
+                    href={v.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex items-center justify-between gap-3 px-3 py-2 border-b last:border-b-0 hover:bg-accent/40"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-foreground truncate">{v.title || v.hostname}</p>
+                      <p className="text-xs text-muted-foreground truncate">{v.url}</p>
+                      <p className="text-xs text-muted-foreground/70">{formatRelativeTime(v.lastSeenAt)}</p>
+                    </div>
+                    <span className="text-xs text-muted-foreground font-mono flex-shrink-0">{v.hostname}</span>
+                  </a>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================
+// Tab Group Card Component
+// ============================================
+
+interface TabGroupCardProps {
+  group: TabGroupRecord;
+  isLinkedToCurrentWindow: boolean;
+  currentWindowId: number | null;
+  isCurrentWindowLinked: boolean;
+  onOpen: () => void;
+  onDelete: () => void;
+  onLink: () => void;
+}
+
+function TabGroupCard({
+  group,
+  isLinkedToCurrentWindow,
+  currentWindowId,
+  isCurrentWindowLinked,
+  onOpen,
+  onDelete,
+  onLink,
+}: TabGroupCardProps) {
+  const tabs = useTabEntries(group.id);
+  const [isExpanded, setIsExpanded] = useState(true);
+  const [isSnapshotsExpanded, setIsSnapshotsExpanded] = useState(false);
+  const snapshots = useTabGroupSnapshots(group.id, 10);
+  const groupMapping = useWindowMapping(group.id);
+
+  useEffect(() => {
+    setIsSnapshotsExpanded(false);
+  }, [group.id]);
+
+  useEffect(() => {
+    if (isExpanded) return;
+    setIsSnapshotsExpanded(false);
+  }, [isExpanded]);
+
+  const groupLinkedToAnotherWindow =
+    groupMapping?.isLinked === true &&
+    groupMapping.browserWindowId !== undefined &&
+    currentWindowId !== null &&
+    groupMapping.browserWindowId !== currentWindowId;
+
+  const canLinkCurrentWindow =
+    currentWindowId !== null && !isCurrentWindowLinked && groupMapping === undefined;
+
+  return (
+    <div
+      className={cn(
+        "rounded-lg border bg-card overflow-hidden",
+        isLinkedToCurrentWindow && "border-emerald-500/40 bg-emerald-950/10"
+      )}
+    >
+      <div className="flex items-center gap-3 p-3">
+        <button
+          className="flex flex-1 items-center gap-3 text-left"
+          onClick={() => setIsExpanded(!isExpanded)}
+        >
+          <IconChevronRight className={cn("size-4 text-muted-foreground transition-transform", isExpanded && "rotate-90")} />
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <h3 className="font-medium truncate text-foreground">{group.name}</h3>
+              {isLinkedToCurrentWindow ? (
+                <span className="text-xs px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                  Linked
+                </span>
+              ) : groupLinkedToAnotherWindow ? (
+                <span className="text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                  Linked
+                </span>
+              ) : null}
+              {group.autoUpdate ? (
+                <span className="text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                  auto-update
+                </span>
+              ) : null}
+            </div>
+            <p className="text-xs text-muted-foreground">{tabs?.length || 0} tabs</p>
+          </div>
+        </button>
+        <div className="flex gap-2">
+          {isLinkedToCurrentWindow && currentWindowId !== null ? (
+            <Button
+              variant="outline"
+              size="icon-sm"
+              onClick={async () => {
+                await unlinkWindowByBrowserId(currentWindowId);
+              }}
+              title="Unlink current window"
+            >
+              <IconLinkOff className="size-4" />
+            </Button>
+          ) : canLinkCurrentWindow ? (
+            <Button variant="outline" size="icon-sm" onClick={onLink} title="Link current window to this group">
+              <IconLink className="size-4" />
+            </Button>
+          ) : null}
+          <Button size="sm" onClick={onOpen}>
+            <IconExternalLink className="size-4" />
+            Open
+          </Button>
+          <Button variant="ghost" size="icon-sm" onClick={onDelete} title="Delete group" className="text-destructive hover:text-destructive">
+            <IconTrash className="size-4" />
+          </Button>
+        </div>
+      </div>
+
+      {isExpanded && tabs && (
+        <div className="border-t bg-muted/30 p-2 space-y-3">
+          {tabs.map((tab) => (
+            <div key={tab.id} className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-accent/50">
+              {tab.favicon && (
+                <img src={tab.favicon} alt="" className="size-4 rounded-sm bg-muted" />
+              )}
+              <span className="flex-1 text-sm truncate text-foreground">{tab.title}</span>
+              <span className="text-xs text-muted-foreground font-mono">
+                {(() => {
+                  try {
+                    return new URL(tab.url).hostname;
+                  } catch {
+                    return tab.url;
+                  }
+                })()}
+              </span>
+            </div>
+          ))}
+
+          <div className="rounded-lg border bg-card/40 overflow-hidden">
+            <div
+              className={cn(
+                "flex items-center justify-between gap-3 px-3 py-2 cursor-pointer select-none",
+                isSnapshotsExpanded && "border-b"
+              )}
+              role="button"
+              tabIndex={0}
+              aria-expanded={isSnapshotsExpanded}
+              onClick={() => setIsSnapshotsExpanded((v) => !v)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setIsSnapshotsExpanded((v) => !v);
+                }
+              }}
+            >
+              <div>
+                <p className="text-sm font-medium text-foreground">Restore points</p>
+                <p className="text-xs text-muted-foreground">
+                  {snapshots?.length ?? 0} snapshot{(snapshots?.length ?? 0) === 1 ? "" : "s"}
+                </p>
+              </div>
+              <div className="flex items-center gap-1">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    await createTabGroupSnapshot({ groupId: group.id, reason: "manual" });
+                  }}
+                >
+                  <IconDeviceFloppy className="size-4" />
+                  Snapshot
+                </Button>
+                <div className="flex h-8 w-8 items-center justify-center">
+                  <IconChevronRight
+                    className={cn(
+                      "size-4 text-muted-foreground transition-transform",
+                      isSnapshotsExpanded && "rotate-90"
+                    )}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {isSnapshotsExpanded ? (
+              snapshots === undefined ? (
+                <div className="px-3 py-3 text-sm text-muted-foreground">Loading snapshots...</div>
+              ) : snapshots.length === 0 ? (
+                <div className="px-3 py-3 text-sm text-muted-foreground">No snapshots yet.</div>
+              ) : (
+                <Accordion type="multiple" className="px-3">
+                  {snapshots.map((s) => (
+                    <AccordionItem key={s.id} value={s.id} className="border-b border-border/50 last:border-b-0">
+                      <AccordionTrigger className="py-3 hover:no-underline">
+                        <div className="flex w-full items-start justify-between gap-3 pr-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-medium text-foreground truncate">{s.name}</span>
+                              <span
+                                className={cn(
+                                  "text-xs px-1.5 py-0.5 rounded",
+                                  s.reason === "periodic"
+                                    ? "bg-muted text-muted-foreground"
+                                    : "bg-primary/20 text-primary"
+                                )}
+                              >
+                                {s.reason === "periodic" ? "auto" : "manual"}
+                              </span>
+                            </div>
+                            <p className="text-xs text-muted-foreground">
+                              {s.tabs.length} tabs · {formatRelativeTime(s.createdAt)}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 flex-shrink-0">
+                            <Button
+                              size="sm"
+                              onClick={async (e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const restored = await restoreTabGroupFromSnapshot({ snapshotId: s.id });
+                                alert(`Restored snapshot into new tab group: ${restored.name}`);
+                              }}
+                            >
+                              <IconRestore className="size-4" />
+                              Restore
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              className="text-destructive hover:text-destructive"
+                              onClick={async (e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (!confirm("Delete this snapshot?")) return;
+                                await deleteTabGroupSnapshot(s.id);
+                              }}
+                              title="Delete snapshot"
+                            >
+                              <IconTrash className="size-4" />
+                            </Button>
+                          </div>
+                        </div>
+                      </AccordionTrigger>
+                      <AccordionContent className="pb-3">
+                        <div className="space-y-1">
+                          {s.tabs
+                            .slice()
+                            .sort((a, b) => a.position - b.position)
+                            .map((t, idx) => (
+                              <div key={idx} className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-accent/40">
+                                {t.favicon ? (
+                                  <img src={t.favicon} alt="" className="size-4 rounded-sm bg-muted" />
+                                ) : (
+                                  <div className="size-4 rounded-sm bg-muted" />
+                                )}
+                                <span className="flex-1 text-sm truncate text-foreground">{t.title}</span>
+                                <span className="text-xs text-muted-foreground font-mono">
+                                  {(() => {
+                                    try {
+                                      return new URL(t.url).hostname;
+                                    } catch {
+                                      return t.url;
+                                    }
+                                  })()}
+                                </span>
+                              </div>
+                            ))}
+                        </div>
+                      </AccordionContent>
+                    </AccordionItem>
+                  ))}
+                </Accordion>
+              )
+            ) : null}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================
+// Save Session View
+// ============================================
+
+interface SaveSessionViewProps {
+  currentTabs: CurrentTab[];
+  currentWindowId: number;
+  workspace: WorkspaceRecord;
+  onBack: () => void;
+  onSaved: () => void;
+}
+
+function SaveSessionView({
+  currentTabs,
+  currentWindowId,
+  workspace,
+  onBack,
+  onSaved,
+}: SaveSessionViewProps) {
+  const [groupName, setGroupName] = useState("");
+  const [linkWindow, setLinkWindow] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
+    if (groupName) return;
+    getNextTabGroupName()
+      .then((name) => setGroupName(name))
+      .catch(() => setGroupName("Tab Group"));
+  }, [groupName]);
+
+  async function handleSave() {
+    if (!groupName.trim()) return;
+
+    setIsSaving(true);
+    try {
+      await saveCurrentWindow(currentWindowId, {
+        workspaceId: workspace.id,
+        groupName: groupName.trim(),
+        link: linkWindow,
+      });
+      onSaved();
+    } catch (err) {
+      console.error("Failed to save session:", err);
+      alert("Failed to save session. Please try again.");
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  return (
+    <div className="p-6">
+      <div className="max-w-2xl">
+        <div className="mb-6">
+          <h2 className="text-2xl font-bold text-foreground">Save Current Session</h2>
+          <p className="text-sm text-muted-foreground">
+            {currentTabs.length} tabs in this window · Saving to {workspace.name}
+          </p>
+        </div>
+
+        <div className="space-y-6">
+          {/* Preview current tabs */}
+          <div className="space-y-2">
+            <Label>Current Window</Label>
+            <div className="rounded-lg border bg-muted/30 p-2 max-h-40 overflow-y-auto">
+              {currentTabs.length === 0 ? (
+                <div className="px-2 py-6 text-center">
+                  <p className="text-sm font-medium text-foreground">No tabs found in this window</p>
+                  <p className="text-xs text-muted-foreground">
+                    Open a few tabs (non-internal pages) and try again.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {currentTabs.slice(0, 8).map((tab) => (
+                    <div key={tab.id} className="flex items-center gap-2 px-2 py-1.5 rounded">
+                      {tab.favIconUrl && (
+                        <img src={tab.favIconUrl} alt="" className="size-4 rounded-sm bg-muted" />
+                      )}
+                      <span className="flex-1 text-sm truncate text-foreground">{tab.title}</span>
+                    </div>
+                  ))}
+                  {currentTabs.length > 8 && (
+                    <p className="px-2 py-1 text-sm text-muted-foreground italic">+{currentTabs.length - 8} more tabs</p>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Tab group name */}
+          <div className="space-y-2">
+            <Label htmlFor="group-name">Tab group name</Label>
+            <Input
+              id="group-name"
+              value={groupName}
+              onChange={(e) => setGroupName(e.target.value)}
+              placeholder="e.g., Research, Project X..."
+            />
+          </div>
+
+          {/* Link option */}
+          <div className="flex items-center space-x-2">
+            <Checkbox
+              id="link-window"
+              checked={linkWindow}
+              onCheckedChange={(checked) => setLinkWindow(checked === true)}
+            />
+            <Label htmlFor="link-window" className="font-normal cursor-pointer">
+              Link this window (auto-update tab group as you work)
+            </Label>
+          </div>
+
+          {/* Actions */}
+          <div className="flex justify-end gap-3 pt-4 border-t">
+            <Button variant="ghost" onClick={onBack}>Cancel</Button>
+            <Button
+              onClick={handleSave}
+              disabled={
+                isSaving ||
+                !groupName.trim()
+              }
+            >
+              {isSaving ? "Saving..." : "Save Session"}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================
+// Utility Functions
+// ============================================
+
+function formatDate(timestamp: number): string {
+  const date = new Date(timestamp);
+  const now = new Date();
+  const diffDays = Math.floor((now.getTime() - date.getTime()) / (1000 * 60 * 60 * 24));
+
+  if (diffDays === 0) return "today";
+  if (diffDays === 1) return "yesterday";
+  if (diffDays < 7) return `${diffDays} days ago`;
+  return date.toLocaleDateString();
+}
+
+function formatRelativeTime(timestamp: number): string {
+  const now = Date.now();
+  const diff = now - timestamp;
+
+  const minutes = Math.floor(diff / (1000 * 60));
+  const hours = Math.floor(diff / (1000 * 60 * 60));
+  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  if (hours < 24) return `${hours}h ago`;
+  if (days < 7) return `${days}d ago`;
+  return new Date(timestamp).toLocaleDateString();
+}

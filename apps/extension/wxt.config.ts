@@ -8,7 +8,7 @@ export default defineConfig({
   manifest: {
     name: "Tabber",
     description: "Local-first workspace and tab sync",
-    permissions: ["tabs", "storage", "unlimitedStorage", "contextMenus"],
+    permissions: ["tabs", "storage", "unlimitedStorage", "contextMenus", "alarms"],
     host_permissions: ["<all_urls>"],
   },
   vite: () => ({

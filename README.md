@@ -29,23 +29,23 @@ tabber/
 pnpm install
 ```
 
+### Monorepo orchestration (Turbo)
+
+This repo uses **Turborepo** to orchestrate `dev`, `build`, and `typecheck` across workspaces with a local cache in `.turbo/` (remote caching is not configured).
+
 ### Run everything in dev mode
 
 ```bash
 pnpm dev
 ```
 
-### Run individual apps
+### Run a single task with Turbo filters
 
 ```bash
-# Extension (Chrome)
-pnpm --filter @tabber/extension dev
-
-# Extension (Firefox)
-pnpm --filter @tabber/extension dev:firefox
-
-# Server
-pnpm --filter @tabber/server dev
+pnpm turbo dev --filter @tabber/extension
+pnpm turbo dev --filter @tabber/server
+pnpm turbo run build --filter @tabber/extension
+pnpm turbo run typecheck --filter @tabber/server
 ```
 
 ### Load extension in Chrome

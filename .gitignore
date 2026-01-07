@@ -32,5 +32,3 @@ coverage/
 # Misc
 *.tgz
 .turbo/
-
-plans/

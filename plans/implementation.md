@@ -343,14 +343,37 @@ Provide:
 
 **Exit criteria:** two browser profiles can sync within seconds; no data loss after reconnect; conflicts converge via CRDT semantics.
 
-### Phase 4 — Realtime robustness + guardrails (2–4 weeks)
+### Phase 4 — Realtime robustness + performance hardening (2–4 weeks)
 
-- MV3 lifecycle hardening (durable queues, wake/start bootstrap, heartbeat)
+- MV3 lifecycle hardening
+  - Durable queues + wake/start bootstrap + heartbeat (assume the service worker can sleep at any time)
+  - Persist critical in-memory SW state (e.g. pinned-tab/window linkage, suppression maps) in `chrome.storage.session` (or Dexie) and restore on startup
+  - Prefer the pinned dashboard page as the long-lived sync/materializer owner (avoid keepalive hacks in the SW)
 - Loop prevention + reconciliation guard
 - Sync action modes (Pull default, Mirror optional)
 - Rate limiting / tab storm protection (batch creates, “open N tabs gradually”, “open discarded”)
+- High-impact perf fixes (client)
+  - Batch Yjs writes in `syncTabGroupFromWindow()` (one `wsDoc.transact()` per reconcile; update only changed tab entries/order; avoid “touching” `updatedAt` unless the tab actually changed).
+  - Stop full-workspace rematerialization on every Yjs update: make `materializeWorkspaceOnce()` incremental (or, as an intermediate step, coalesce more aggressively so you do at most one materialize run per workspace “tick”).
+  - Avoid applying local changes back onto the same window: tag local reconcile writes with Yjs `transactionOrigin` and only schedule `syncWindowFromTabGroup()` for remote-origin updates.
+  - Deduplicate background “apply” triggers so a single logical change doesn’t cause multiple `syncWindowFromTabGroup()` passes (e.g. “db-materialized” event + BroadcastChannel invalidations).
+  - Optimize reconcile/apply matching: avoid O(n²) URL matching in both directions (build a URL → tab list map once), and avoid full `tabs.query()` scans when possible (use query filters for dashboard tabs if supported).
+  - Batch browser tab operations where possible (moves/creates) to reduce API churn during large applies.
+  - Dexie hot paths: replace full scans (`Table.filter`) and `.sortBy("position")` patterns in hot code with proper indexes (e.g. compound `[workspaceId+position]` / `[groupId+position]`), and move history retention pruning off the critical write path.
+  - Avoid N+1 UI queries (workspace/group stats): cache counts during materialization or compute via batched/indexed queries.
+  - UI invalidation: scope invalidations (workspace/entity) so unrelated hooks don’t re-run on every change.
+- High-impact perf fixes (server)
+  - Persistence correctness: don’t cancel a pending persist on last disconnect unless you flush first.
+  - Reduce write amplification as docs grow: prefer storing incremental updates + periodic checkpoints over repeatedly snapshotting full doc state; compress large payloads.
+  - Bootstrap efficiency: use Yjs state vectors to send only missing updates when a client already has most of the doc.
+- Next-level scaling (can defer if v1 is already “fast enough”)
+  - Reduce WebSocket connection count: connect only to active workspaces (selected workspace + workspaces with linked windows), keep others local-only until needed.
+  - Lazy-load/unload workspace docs (and their WebSocket providers) so inactive workspaces don’t consume memory/connections; add a doc “compaction/checkpoint” strategy if long-lived docs grow too large.
+  - Ensure only one “materializer + yjs sync owner” runs (leader election / lock across background + dashboard contexts), or split read-only DB helpers from sync/materialization side effects.
+  - Consider WebSocket multiplexing if “one socket per workspace doc” becomes a bottleneck.
+  - Make reconcile incremental (event-driven) with periodic full resync (instead of “every tab event → tabs.query() → rewrite many Yjs entries”).
 
-**Exit criteria:** heavy use (hundreds of tabs) doesn’t spiral; no infinite loops; acceptable latency.
+**Exit criteria:** heavy use (hundreds of tabs) doesn’t spiral; no infinite loops; acceptable latency; performance work scales with “changes” not “total tabs”.
 
 ### Phase 5 — Search + history UX (2–3 weeks)
 
@@ -379,6 +402,18 @@ Provide:
 
 **Exit criteria:** Chrome + Firefox builds; self-host docs complete; Docker image; CI passing; stable beta.
 
+### Phase 8 — Benchmarking + performance regression suite (post‑MVP, ongoing)
+
+- Instrument + log core hot paths:
+  - Reconcile: time in `syncTabGroupFromWindow()`, tabs touched, Yjs transactions per reconcile.
+  - Sync: Yjs update payload sizes and send frequency per user action (look for “many tiny updates”).
+  - Materializer: duration + number of Dexie writes per Yjs update (esp. rows updated for small edits).
+  - Apply: how often `syncWindowFromTabGroup()` runs and how often it’s a no-op.
+- Add repeatable “large workspace” scenarios (300–1000 tabs) via Playwright/manual scripts and record baselines.
+- Add performance budgets/alerts (simple thresholds) so regressions are caught early.
+
+**Exit criteria:** a repeatable benchmark run exists, produces comparable numbers, and catches obvious regressions.
+
 ---
 
 ## 9) Future: workspace notes + split view
@@ -397,6 +432,7 @@ Ship v1 without notes; design now so it fits later:
 - **Data bloat**: snapshot + checkpoint; retention settings.
 - **Store review/policy**: avoid “keepalive hacks”; justify any long-lived behavior with user value (pinned tab UX) and provide an option to disable realtime.
 
+---
 
 # Implementation Log
 _A chronological record of implementation progress._
@@ -429,6 +465,20 @@ _A chronological record of implementation progress._
 
 **Shared (`packages/shared/`):**
 - Core entity types + sync envelope/change types + helpers (`generateId`, `now`, `urlToUrlId`).
+
+### 2026-01-16 — Phase 3 basic sync (Yjs)
+
+**Server (`apps/server/`):**
+- Replaced the JSON sync stub with a minimal Yjs websocket server at `GET /sync/:docName` (token via `?token=`), with file-based persistence (`data/yjs/*.bin`).
+- `/bootstrap` now returns the persisted Yjs update as `updateBase64` (defaults to the root doc if no `workspaceId`/`docName` is provided).
+- `/healthz` now includes basic Yjs stats (active docs + connections).
+
+**Extension (`apps/extension/`):**
+- Introduced Yjs docs (`root` + `ws-<workspaceId>`) with `y-indexeddb` local persistence and optional `y-websocket` connection (driven by Settings → Self-host mode).
+- Moved workspace/group/tab writes to Yjs and added a Dexie materializer (Yjs → Dexie) for the UI; included a one-time local reset during the Phase 3 transition.
+
+**Docs:**
+- Added `plans/phase3-manual-sync-test.md` for a minimal 2-profile sync verification workflow.
 
 ---
 

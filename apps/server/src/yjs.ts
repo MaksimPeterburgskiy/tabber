@@ -1,0 +1,271 @@
+import * as Y from "yjs";
+import * as syncProtocol from "y-protocols/sync";
+import * as awarenessProtocol from "y-protocols/awareness";
+import * as encoding from "lib0/encoding";
+import * as decoding from "lib0/decoding";
+import path from "node:path";
+import fs from "node:fs/promises";
+import fsSync from "node:fs";
+
+const messageSync = 0;
+const messageAwareness = 1;
+
+const DATA_DIR = process.env.TABBER_DATA_DIR || path.join(process.cwd(), "data");
+const YJS_DIR = path.join(DATA_DIR, "yjs");
+const PERSIST_DEBOUNCE_MS = 1_000;
+const PING_TIMEOUT_MS = 30_000;
+
+function docFilename(docName: string): string {
+  return `${encodeURIComponent(docName)}.bin`;
+}
+
+function docPath(docName: string): string {
+  return path.join(YJS_DIR, docFilename(docName));
+}
+
+function readPersistedStateSync(docName: string): Uint8Array | null {
+  try {
+    const buf = fsSync.readFileSync(docPath(docName));
+    return new Uint8Array(buf);
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function writePersistedState(docName: string, state: Uint8Array): Promise<void> {
+  await fs.mkdir(YJS_DIR, { recursive: true });
+  const target = docPath(docName);
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+  await fs.writeFile(tmp, state);
+  await fs.rename(tmp, target);
+}
+
+const persistTimers = new Map<string, NodeJS.Timeout>();
+
+function schedulePersist(doc: WSSharedDoc): void {
+  if (persistTimers.has(doc.name)) return;
+
+  const timer = setTimeout(() => {
+    persistTimers.delete(doc.name);
+    void writePersistedState(doc.name, Y.encodeStateAsUpdate(doc)).catch((err) => {
+      console.error("[Tabber] Failed to persist Yjs doc:", doc.name, err);
+    });
+  }, PERSIST_DEBOUNCE_MS);
+
+  persistTimers.set(doc.name, timer);
+}
+
+function send(doc: WSSharedDoc, conn: any, message: Uint8Array): void {
+  try {
+    conn.send(message, {}, (err: unknown) => {
+      if (err) closeConn(doc, conn);
+    });
+  } catch {
+    closeConn(doc, conn);
+  }
+}
+
+function closeConn(doc: WSSharedDoc, conn: any): void {
+  if (!doc.conns.has(conn)) return;
+
+  const controlledIds = doc.conns.get(conn);
+  doc.conns.delete(conn);
+
+  if (controlledIds && controlledIds.size > 0) {
+    awarenessProtocol.removeAwarenessStates(doc.awareness, Array.from(controlledIds), null);
+  }
+
+  if (doc.conns.size === 0) {
+    docs.delete(doc.name);
+    const t = persistTimers.get(doc.name);
+    if (t) {
+      clearTimeout(t);
+      persistTimers.delete(doc.name);
+    }
+  }
+
+  try {
+    conn.close();
+  } catch {
+    // ignore
+  }
+}
+
+function updateHandler(update: Uint8Array, _origin: unknown, doc: WSSharedDoc): void {
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, messageSync);
+  syncProtocol.writeUpdate(encoder, update);
+  const message = encoding.toUint8Array(encoder);
+  doc.conns.forEach((_, conn) => send(doc, conn, message));
+  schedulePersist(doc);
+}
+
+export class WSSharedDoc extends Y.Doc {
+  name: string;
+  conns: Map<any, Set<number>>;
+  awareness: awarenessProtocol.Awareness;
+
+  constructor(name: string) {
+    super({ gc: true });
+    this.name = name;
+    this.conns = new Map();
+    this.awareness = new awarenessProtocol.Awareness(this);
+    this.awareness.setLocalState(null);
+
+    const awarenessChangeHandler = (
+      changes: { added: number[]; updated: number[]; removed: number[] },
+      conn: any | null
+    ) => {
+      const changedClients = changes.added.concat(changes.updated, changes.removed);
+      if (conn !== null) {
+        const connControlledIds = this.conns.get(conn);
+        if (connControlledIds) {
+          changes.added.forEach((clientId) => connControlledIds.add(clientId));
+          changes.removed.forEach((clientId) => connControlledIds.delete(clientId));
+        }
+      }
+
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, messageAwareness);
+      encoding.writeVarUint8Array(
+        encoder,
+        awarenessProtocol.encodeAwarenessUpdate(this.awareness, changedClients)
+      );
+      const buff = encoding.toUint8Array(encoder);
+      this.conns.forEach((_, c) => send(this, c, buff));
+    };
+
+    this.awareness.on("update", awarenessChangeHandler);
+    this.on("update", updateHandler as any);
+  }
+}
+
+export const docs = new Map<string, WSSharedDoc>();
+
+export function getYDoc(docName: string, gc = true): WSSharedDoc {
+  const existing = docs.get(docName);
+  if (existing) return existing;
+
+  const doc = new WSSharedDoc(docName);
+  doc.gc = gc;
+
+  const stored = readPersistedStateSync(docName);
+  if (stored) {
+    Y.applyUpdate(doc, stored);
+  }
+
+  docs.set(docName, doc);
+  return doc;
+}
+
+function messageListener(conn: any, doc: WSSharedDoc, message: Uint8Array): void {
+  try {
+    const encoder = encoding.createEncoder();
+    const decoder = decoding.createDecoder(message);
+    const messageType = decoding.readVarUint(decoder);
+
+    switch (messageType) {
+      case messageSync: {
+        encoding.writeVarUint(encoder, messageSync);
+        syncProtocol.readSyncMessage(decoder, encoder, doc, conn);
+        if (encoding.length(encoder) > 1) {
+          send(doc, conn, encoding.toUint8Array(encoder));
+        }
+        break;
+      }
+      case messageAwareness: {
+        awarenessProtocol.applyAwarenessUpdate(
+          doc.awareness,
+          decoding.readVarUint8Array(decoder),
+          conn
+        );
+        break;
+      }
+      default:
+        break;
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+export function setupWSConnection(conn: any, docName: string, gc = true): void {
+  conn.binaryType = "arraybuffer";
+
+  const doc = getYDoc(docName, gc);
+  doc.conns.set(conn, new Set());
+
+  conn.on("message", (message: ArrayBuffer) => {
+    messageListener(conn, doc, new Uint8Array(message));
+  });
+
+  let pongReceived = true;
+  const pingInterval = setInterval(() => {
+    if (!pongReceived) {
+      if (doc.conns.has(conn)) closeConn(doc, conn);
+      clearInterval(pingInterval);
+      return;
+    }
+
+    if (doc.conns.has(conn)) {
+      pongReceived = false;
+      try {
+        conn.ping();
+      } catch {
+        closeConn(doc, conn);
+        clearInterval(pingInterval);
+      }
+    }
+  }, PING_TIMEOUT_MS);
+
+  conn.on("close", () => {
+    closeConn(doc, conn);
+    clearInterval(pingInterval);
+  });
+
+  conn.on("pong", () => {
+    pongReceived = true;
+  });
+
+  // Send sync step 1
+  {
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, messageSync);
+    syncProtocol.writeSyncStep1(encoder, doc);
+    send(doc, conn, encoding.toUint8Array(encoder));
+
+    const awarenessStates = doc.awareness.getStates();
+    if (awarenessStates.size > 0) {
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, messageAwareness);
+      encoding.writeVarUint8Array(
+        encoder,
+        awarenessProtocol.encodeAwarenessUpdate(doc.awareness, Array.from(awarenessStates.keys()))
+      );
+      send(doc, conn, encoding.toUint8Array(encoder));
+    }
+  }
+}
+
+export async function getPersistedYjsUpdate(docName: string): Promise<Uint8Array | null> {
+  try {
+    const buf = await fs.readFile(docPath(docName));
+    return new Uint8Array(buf);
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export function getYjsHealthStats(): { activeDocuments: number; connections: number } {
+  const activeDocuments = docs.size;
+  let connections = 0;
+  for (const doc of docs.values()) connections += doc.conns.size;
+  return { activeDocuments, connections };
+}
+

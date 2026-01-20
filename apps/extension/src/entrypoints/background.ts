@@ -2,19 +2,24 @@
 // Handles pinned tab management, session tracking, and linked-window auto-updating
 
 import {
-  createTabGroup,
-  ensureSession,
-  getWindowMappingByBrowserId,
-  getTabGroup,
-  getNextTabGroupName,
-  linkWindowToTabGroup,
-  recordWorkspaceVisitForGroup,
-  syncTabGroupFromWindow,
-  unlinkWindowByBrowserId,
+    createTabGroup,
+    db,
+    ensureSession,
+    getAppSettings,
+    getNextTabGroupName,
+    getTabGroup,
+    getWindowMappingByBrowserId,
+    linkWindowToTabGroup,
+    recordWorkspaceVisitForGroup,
+    syncTabGroupFromWindow,
+    unlinkWindowByBrowserId,
 } from "@/lib/db";
+import { subscribeDbInvalidated } from "@/lib/dbBroadcast";
+import { syncWindowFromTabGroup } from "@/lib/windowAutoUpdate";
+import { setTabberSyncConfig, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
 
 const DASHBOARD_PATH = "/dashboard.html";
-const RECONCILE_DEBOUNCE_MS = 250;
+const RECONCILE_DEBOUNCE_MS = 150;
 const CONTEXT_MENU_OPEN_DASHBOARD_ID = "tabber-open-dashboard";
 const ENSURE_PINNED_ALARM_PREFIX = "tabber-ensure-pinned:";
 const ENSURE_PINNED_RETRY_WINDOW_MS = 10 * 60_000;
@@ -30,6 +35,16 @@ interface EnsurePinnedRetryState {
 }
 
 const ensurePinnedRetryState = new Map<number, EnsurePinnedRetryState>();
+
+async function configureYjsSyncFromSettings(): Promise<void> {
+  const settings = await getAppSettings({ allowCache: false });
+  const serverUrl = settings.selfHostMode ? tabberWsSyncBaseUrlFromServerBaseUrl(settings.selfHostServerUrl) : "";
+  setTabberSyncConfig({
+    enabled: settings.selfHostMode && !!serverUrl,
+    serverUrl,
+    token: settings.selfHostAuthToken,
+  });
+}
 
 // Build the full extension URL to the dashboard page.
 function getDashboardUrl(): string {
@@ -327,20 +342,250 @@ async function ensurePinnedTabsInAllWindows(): Promise<void> {
   }
 }
 
-const reconcileTimers = new Map<number, number>();
+const autoUpdateInWindowQueue = new Map<number, Promise<void>>();
+const autoUpdateActiveWindows = new Set<number>();
+const reconcileSuppressUntilMs = new Map<number, number>();
+const autoUpdateSuppressUntilMs = new Map<number, number>();
+const autoUpdateRetryTimers = new Map<number, number>();
+
+interface ReconcileState {
+  pending: boolean;
+  running: boolean;
+  lastRequestedAtMs: number;
+  lastReason: string;
+  timerId?: number;
+}
+
+const reconcileStateByWindowId = new Map<number, ReconcileState>();
+
+function getReconcileState(windowId: number): ReconcileState {
+  const existing = reconcileStateByWindowId.get(windowId);
+  if (existing) return existing;
+  const created: ReconcileState = {
+    pending: false,
+    running: false,
+    lastRequestedAtMs: 0,
+    lastReason: "unknown",
+  };
+  reconcileStateByWindowId.set(windowId, created);
+  return created;
+}
+
+function suppressReconcileForWindow(windowId: number, durationMs: number): void {
+  reconcileSuppressUntilMs.set(windowId, Date.now() + durationMs);
+}
+
+function isReconcileSuppressedForWindow(windowId: number): boolean {
+  const until = reconcileSuppressUntilMs.get(windowId);
+  if (until === undefined) return false;
+  if (Date.now() > until) {
+    reconcileSuppressUntilMs.delete(windowId);
+    return false;
+  }
+  return true;
+}
+
+function suppressAutoUpdateForWindow(windowId: number, durationMs: number): void {
+  autoUpdateSuppressUntilMs.set(windowId, Date.now() + durationMs);
+}
+
+function isAutoUpdateSuppressedForWindow(windowId: number): boolean {
+  const until = autoUpdateSuppressUntilMs.get(windowId);
+  if (until === undefined) return false;
+  if (Date.now() > until) {
+    autoUpdateSuppressUntilMs.delete(windowId);
+    return false;
+  }
+  return true;
+}
+
+function cancelReconcile(windowId: number): void {
+  const state = reconcileStateByWindowId.get(windowId);
+  if (!state?.timerId) return;
+  clearTimeout(state.timerId);
+  state.timerId = undefined;
+}
+
+function clearReconcileState(windowId: number): void {
+  cancelReconcile(windowId);
+  reconcileStateByWindowId.delete(windowId);
+}
+
+function scheduleReconcileTimer(windowId: number): void {
+  const state = getReconcileState(windowId);
+  if (state.running) return;
+  if (!state.pending) return;
+
+  cancelReconcile(windowId);
+
+  const nowMs = Date.now();
+  const suppressUntil = reconcileSuppressUntilMs.get(windowId);
+  const debouncedAtMs = state.lastRequestedAtMs + RECONCILE_DEBOUNCE_MS;
+  let runAtMs = Math.max(debouncedAtMs, suppressUntil ?? 0, nowMs);
+
+  // If an auto-update apply pass is active, defer reconcile retries briefly to avoid busy-looping.
+  if (autoUpdateActiveWindows.has(windowId)) {
+    runAtMs = Math.max(runAtMs, nowMs + 100);
+  }
+
+  const delayMs = runAtMs - nowMs;
+  const timer = setTimeout(() => {
+    const current = reconcileStateByWindowId.get(windowId);
+    if (current) current.timerId = undefined;
+    void runReconcile(windowId).catch((err) => console.warn("[Tabber] Reconcile runner failed:", err));
+  }, delayMs) as unknown as number;
+
+  state.timerId = timer;
+}
+
+async function runReconcile(windowId: number): Promise<void> {
+  const state = getReconcileState(windowId);
+  if (!state.pending) return;
+
+  // Don't reconcile mid-apply, and don't reconcile while we're intentionally ignoring apply-induced tab events.
+  if (autoUpdateActiveWindows.has(windowId) || isReconcileSuppressedForWindow(windowId)) {
+    scheduleReconcileTimer(windowId);
+    return;
+  }
+
+  state.pending = false;
+  state.running = true;
+  const reason = state.lastReason;
+  try {
+    await reconcileLinkedWindow(windowId, reason);
+  } finally {
+    state.running = false;
+    // If we got additional events while running, schedule another pass.
+    scheduleReconcileTimer(windowId);
+  }
+}
+
+async function runExclusiveAutoUpdateForWindow(windowId: number, fn: () => Promise<void>): Promise<void> {
+  const previous = autoUpdateInWindowQueue.get(windowId) ?? Promise.resolve();
+
+  const next = previous
+    .catch(() => undefined)
+    .then(fn)
+    .finally(() => {
+      if (autoUpdateInWindowQueue.get(windowId) === next) {
+        autoUpdateInWindowQueue.delete(windowId);
+      }
+    });
+
+  autoUpdateInWindowQueue.set(windowId, next);
+  await next;
+}
+
+function scheduleAutoUpdateRetry(windowId: number, groupId: string, reason: string): void {
+  if (autoUpdateRetryTimers.has(windowId)) return;
+
+  const until = autoUpdateSuppressUntilMs.get(windowId);
+  const delayMs = Math.max((until ?? Date.now()) - Date.now(), 0) + 50;
+
+  const timer = setTimeout(() => {
+    autoUpdateRetryTimers.delete(windowId);
+    requestAutoUpdate(windowId, groupId, `${reason}:retry`).catch(() => undefined);
+  }, delayMs) as unknown as number;
+
+  autoUpdateRetryTimers.set(windowId, timer);
+}
 
 // Debounce reconcile runs for a window so bursts of tab events coalesce into a single sync.
 function scheduleReconcile(windowId: number, reason: string): void {
-  const existing = reconcileTimers.get(windowId);
-  if (existing) clearTimeout(existing);
+  const reconcileSuppressed = isReconcileSuppressedForWindow(windowId);
+  const autoUpdateActive = autoUpdateActiveWindows.has(windowId);
 
-  const timer = setTimeout(async () => {
-    reconcileTimers.delete(windowId);
-    await reconcileLinkedWindow(windowId, reason);
-  }, RECONCILE_DEBOUNCE_MS);
+  const state = getReconcileState(windowId);
+  state.pending = true;
+  state.lastRequestedAtMs = Date.now();
+  state.lastReason = reason;
 
-  // In MV3, setTimeout returns a number-like id in most environments.
-  reconcileTimers.set(windowId, timer as unknown as number);
+  if (
+    reason === "tab-created" ||
+    reason === "tab-removed" ||
+    reason === "tab-moved" ||
+    reason === "tab-detached" ||
+    reason === "tab-attached"
+  ) {
+    // Give the local reconcile a chance to run before we apply remote changes back onto this window.
+    // Avoid extending auto-update suppression for the tab events we caused ourselves during an apply pass.
+    if (!autoUpdateActive && !reconcileSuppressed) {
+      suppressAutoUpdateForWindow(windowId, 1_500);
+    }
+  }
+
+  scheduleReconcileTimer(windowId);
+}
+
+async function requestAutoUpdate(windowId: number, groupId: string, reason: string): Promise<void> {
+  await applyGroupToLinkedWindow(windowId, groupId, reason);
+}
+
+async function applyGroupToLinkedWindow(windowId: number, groupId: string, reason: string): Promise<void> {
+  await runExclusiveAutoUpdateForWindow(windowId, async () => {
+    try {
+      if (isAutoUpdateSuppressedForWindow(windowId)) {
+        scheduleAutoUpdateRetry(windowId, groupId, reason);
+        return;
+      }
+
+      const group = await getTabGroup(groupId);
+      if (!group) throw new Error(`Tab group not found: ${groupId}`);
+      if (!group.autoUpdate) return;
+
+      cancelReconcile(windowId);
+
+      console.debug(`[Tabber] Auto-updating window ${windowId} (${reason}) <- group ${groupId}`);
+      autoUpdateActiveWindows.add(windowId);
+      try {
+        await syncWindowFromTabGroup(windowId, groupId);
+      } finally {
+        autoUpdateActiveWindows.delete(windowId);
+        // Ignore the immediate tab events caused by the apply pass.
+        suppressReconcileForWindow(windowId, 300);
+        scheduleReconcileTimer(windowId);
+      }
+    } catch (err) {
+      if (isNoSuchWindowError(err)) return;
+
+      const message = String(err);
+      if (message.includes("Tab group not found:")) {
+        console.warn(`[Tabber] Unlinking window ${windowId} after auto-update failure:`, message);
+        await unlinkWindowByBrowserId(windowId).catch(() => undefined);
+        return;
+      }
+
+      if (isTabsCannotBeEditedError(err)) {
+        // Tab strip is in a transient "dragging" state; retry shortly.
+        setTimeout(() => {
+          void requestAutoUpdate(windowId, groupId, "retry-tabs-not-editable").catch(() => undefined);
+        }, 500);
+        return;
+      }
+
+      console.warn(`[Tabber] Auto-update failed (${reason}) for window ${windowId}:`, err);
+    }
+  });
+}
+
+async function scheduleAutoUpdateForWorkspace(workspaceId: string, reason: string): Promise<void> {
+  const mappings = (await db.windowMappings.toArray()).filter((m) => m.isLinked);
+  if (mappings.length === 0) return;
+
+  for (const mapping of mappings) {
+    const group = await getTabGroup(mapping.groupId);
+    if (!group) continue;
+    if (group.workspaceId !== workspaceId) continue;
+    await requestAutoUpdate(mapping.browserWindowId, mapping.groupId, reason);
+  }
+}
+
+async function scheduleAutoUpdateForAllLinked(reason: string): Promise<void> {
+  const mappings = (await db.windowMappings.toArray()).filter((m) => m.isLinked);
+  if (mappings.length === 0) return;
+  for (const mapping of mappings) {
+    await requestAutoUpdate(mapping.browserWindowId, mapping.groupId, reason);
+  }
 }
 
 // If a window is linked, sync its tab group from the current window state.
@@ -349,8 +594,21 @@ async function reconcileLinkedWindow(windowId: number, reason: string): Promise<
     const mapping = await getWindowMappingByBrowserId(windowId);
     if (!mapping?.isLinked) return;
 
+    console.debug(`[Tabber] Reconciling window ${windowId} (${reason}) -> group ${mapping.groupId}`);
     await syncTabGroupFromWindow(windowId, mapping.groupId);
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Tab group not found:")) {
+      console.warn(
+        `[Tabber] Unlinking window ${windowId} after reconcile failure (${reason}):`,
+        err.message
+      );
+      try {
+        await unlinkWindowByBrowserId(windowId);
+      } catch (unlinkErr) {
+        console.warn(`[Tabber] Failed to unlink window ${windowId} after reconcile failure:`, unlinkErr);
+      }
+      return;
+    }
     console.warn(`[Tabber] Reconcile failed (${reason}) for window ${windowId}:`, err);
   }
 }
@@ -364,7 +622,7 @@ async function initializeSessionsAndLinks(): Promise<void> {
 
     const mapping = await getWindowMappingByBrowserId(win.id);
     if (mapping?.isLinked) {
-      scheduleReconcile(win.id, "startup");
+      await requestAutoUpdate(win.id, mapping.groupId, "startup");
     }
   }
 }
@@ -404,6 +662,39 @@ async function registerOpenDashboardContextMenu(): Promise<void> {
 export default defineBackground(() => {
   console.log("[Tabber] Background service worker started");
 
+  configureYjsSyncFromSettings().catch((err) => {
+    console.warn("[Tabber] Failed to configure sync:", err);
+  });
+
+  // Keep sync configuration fresh when the dashboard updates settings.
+  browser.runtime.onMessage.addListener((message) => {
+    const msg = message as unknown;
+    if (!msg || typeof msg !== "object") return;
+    const type = (msg as { type?: unknown }).type;
+
+    if (type === "tabber:settings-updated") {
+      return configureYjsSyncFromSettings()
+        .then(async () => scheduleAutoUpdateForAllLinked("settings-updated"))
+        .catch((err) => {
+          console.warn("[Tabber] Failed to reconfigure sync:", err);
+        });
+    }
+
+    if (type === "tabber:db-materialized") {
+      const scope = (msg as { scope?: unknown }).scope;
+      const workspaceId = (msg as { workspaceId?: unknown }).workspaceId;
+
+      const promise =
+        scope === "workspace" && typeof workspaceId === "string" && workspaceId
+          ? scheduleAutoUpdateForWorkspace(workspaceId, "db-materialized-workspace")
+          : scheduleAutoUpdateForAllLinked("db-materialized-root");
+
+      return promise.catch((err) => {
+        console.warn("[Tabber] Failed to auto-update linked windows after materialize:", err);
+      });
+    }
+  });
+
   // Handle per-window ensure-pinned retries via the alarms API (MV3-friendly).
   if ("alarms" in browser) {
     browser.alarms.onAlarm.addListener((alarm) => {
@@ -431,9 +722,23 @@ export default defineBackground(() => {
   // Ensure pinned tabs exist on startup
   ensurePinnedTabsInAllWindows();
 
-  // Track all current windows as sessions and reconcile any linked windows
+  // Track all current windows as sessions and pull group state into any linked windows
   initializeSessionsAndLinks().catch((err) => {
     console.warn("[Tabber] Failed to initialize sessions:", err);
+  });
+
+  // Apply remote/Yjs updates onto any linked windows so the real tab strips converge with the DB model.
+  subscribeDbInvalidated((msg) => {
+    if (msg.scope === "workspace" && msg.workspaceId) {
+      scheduleAutoUpdateForWorkspace(msg.workspaceId, "db-invalidated-workspace").catch((err) => {
+        console.warn("[Tabber] Failed to auto-update workspace windows:", err);
+      });
+      return;
+    }
+
+    scheduleAutoUpdateForAllLinked("db-invalidated-root").catch((err) => {
+      console.warn("[Tabber] Failed to auto-update linked windows:", err);
+    });
   });
 
   // Create pinned tab when a new window is created
@@ -522,6 +827,16 @@ export default defineBackground(() => {
     dashboardTabIdByWindowId.delete(windowId);
     ensurePinnedInWindowQueue.delete(windowId);
     ensurePinnedLastActivatedEnsureMs.delete(windowId);
+    autoUpdateInWindowQueue.delete(windowId);
+    autoUpdateActiveWindows.delete(windowId);
+    reconcileSuppressUntilMs.delete(windowId);
+    autoUpdateSuppressUntilMs.delete(windowId);
+    const retryTimer = autoUpdateRetryTimers.get(windowId);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      autoUpdateRetryTimers.delete(windowId);
+    }
+    clearReconcileState(windowId);
     await clearEnsurePinnedRetry(windowId);
   });
 
@@ -582,6 +897,7 @@ export default defineBackground(() => {
       return;
     }
 
+    console.debug(`[Tabber] Tab created in window ${tab.windowId}: tab ${tab.id ?? "unknown"}`);
     scheduleReconcile(tab.windowId, "tab-created");
   });
 

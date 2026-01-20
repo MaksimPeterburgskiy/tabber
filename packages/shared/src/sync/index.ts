@@ -42,3 +42,6 @@ export interface SyncError {
   message: string;
 }
 
+// Yjs sync helpers (Phase 3+)
+export * from "./yjs";
+

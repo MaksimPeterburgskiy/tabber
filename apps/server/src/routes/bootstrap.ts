@@ -1,9 +1,11 @@
 import type { FastifyInstance } from "fastify";
 import { verifyToken } from "../auth";
+import { TABBER_YJS_ROOT_DOC_NAME, tabberWorkspaceDocName } from "@tabber/shared";
+import { getPersistedYjsUpdate } from "../yjs";
 
 interface BootstrapQuery {
   workspaceId?: string;
-  since?: string;
+  docName?: string;
 }
 
 export async function bootstrapRoutes(fastify: FastifyInstance) {
@@ -16,20 +18,16 @@ export async function bootstrapRoutes(fastify: FastifyInstance) {
         return reply.code(401).send({ error: "Unauthorized" });
       }
 
-      const { workspaceId, since } = request.query;
+      const { workspaceId, docName } = request.query;
 
-      if (!workspaceId) {
-        return reply.code(400).send({ error: "workspaceId is required" });
-      }
+      const resolvedDocName =
+        docName?.trim() ||
+        (workspaceId ? tabberWorkspaceDocName(workspaceId) : TABBER_YJS_ROOT_DOC_NAME);
 
-      const sinceTimestamp = since ? parseInt(since, 10) : 0;
-
-      // TODO: Implement actual bootstrap logic with database
-      // For now, return empty state
+      const update = await getPersistedYjsUpdate(resolvedDocName);
       return {
-        workspaceId,
-        since: sinceTimestamp,
-        changes: [],
+        docName: resolvedDocName,
+        updateBase64: update ? Buffer.from(update).toString("base64") : null,
         serverTime: Date.now(),
       };
     }

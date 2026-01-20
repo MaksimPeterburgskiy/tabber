@@ -1,9 +1,5 @@
 # AGENTS.md
 
-## Instructions
-
-Always search for the most up-to-date documentation and resources instead of relying solely on your own knowledge using context7 or alternatively web search.
-
 ## Project overview
 
 Tabber is a local-first browser extension for workspace and tab sync. The extension (IndexedDB) is the source of truth; the server is an optional sync relay.

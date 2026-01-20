@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { resetAppSettings, updateAppSettings, useAppSettings, type AppSettings } from "@/lib";
 import { cn } from "@/lib/utils";
+import { setTabberSyncConfig, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
 
 function msToMinutes(ms: number): number {
   return Math.max(1, Math.round(ms / 60_000));
@@ -55,6 +56,17 @@ export function SettingsPanel(props: { onBack: () => void }) {
     setServerTest({ status: "idle" });
     try {
       await updateAppSettings(draft);
+      const serverUrl = draft.selfHostMode ? tabberWsSyncBaseUrlFromServerBaseUrl(draft.selfHostServerUrl) : "";
+      setTabberSyncConfig({
+        enabled: draft.selfHostMode && !!serverUrl,
+        serverUrl,
+        token: draft.selfHostAuthToken,
+      });
+      try {
+        await browser.runtime.sendMessage({ type: "tabber:settings-updated" });
+      } catch {
+        // ignore
+      }
     } finally {
       setIsSaving(false);
     }
@@ -65,6 +77,12 @@ export function SettingsPanel(props: { onBack: () => void }) {
     setServerTest({ status: "idle" });
     try {
       await resetAppSettings();
+      setTabberSyncConfig({ enabled: false, serverUrl: "", token: "" });
+      try {
+        await browser.runtime.sendMessage({ type: "tabber:settings-updated" });
+      } catch {
+        // ignore
+      }
     } finally {
       setIsSaving(false);
     }

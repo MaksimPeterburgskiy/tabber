@@ -47,6 +47,7 @@ import {
     useWindowMappingByBrowserId,
 } from "@/lib";
 import { cn } from "@/lib/utils";
+import { setTabberSyncConfig, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
 import { SettingsPanel } from "./SettingsPanel";
 
 interface CurrentTab {
@@ -116,12 +117,25 @@ function AppContent() {
   const [isCreatingWorkspace, setIsCreatingWorkspace] = useState(false);
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
 
+  const settings = useAppSettings();
   const workspaces = useWorkspaces();
   const selectedGroups = useTabGroups(selectedWorkspaceId ?? undefined);
   const selectedWorkspace = workspaces?.find((w) => w.id === selectedWorkspaceId);
   const saveSessionWorkspace = workspaces?.find((w) => w.id === saveSessionWorkspaceId);
   const windowMapping = useWindowMappingByBrowserId(currentWindowId ?? undefined);
   const linkedGroup = useTabGroup(windowMapping?.groupId);
+
+  // Keep this dashboard page connected after reloads. The background service worker is not persistent in MV3,
+  // so we need to configure sync in UI contexts too.
+  useEffect(() => {
+    if (!settings) return;
+    const serverUrl = settings.selfHostMode ? tabberWsSyncBaseUrlFromServerBaseUrl(settings.selfHostServerUrl) : "";
+    setTabberSyncConfig({
+      enabled: settings.selfHostMode && !!serverUrl,
+      serverUrl,
+      token: settings.selfHostAuthToken,
+    });
+  }, [settings]);
 
   useEffect(() => {
     loadCurrentTabs();

@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import { getYjsHealthStats } from "../yjs";
 
 export async function healthRoutes(fastify: FastifyInstance) {
   fastify.get("/health", async () => {
@@ -6,7 +7,7 @@ export async function healthRoutes(fastify: FastifyInstance) {
   });
 
   fastify.get("/healthz", async () => {
-    return { status: "ok" };
+    return { status: "ok", yjs: getYjsHealthStats() };
   });
 }
 

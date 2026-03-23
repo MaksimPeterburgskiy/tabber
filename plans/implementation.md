@@ -51,21 +51,18 @@ Build a **local‑first browser extension** that organizes tabs into **Workspace
 - **Session** = current, possibly unsaved, live window state.
 - **Linked window** = a browser window currently mirroring a saved Tab Group.
 
-### 2.2 Sync action modes (avoid destructive surprises)
+### 2.2 Sync behavior (live propagation)
 
-Auto‑opening/closing tabs across devices is powerful but risky. Ship with modes:
+Remote changes should propagate **live** to linked windows. We are not planning a separate “pull/apply later” mode.
 
-1. **Mirror mode (aggressive, default)**: remote changes immediately apply to linked windows (open/close/move).
-2. **Pull mode**: remote changes update the saved model immediately, but linked windows show a banner: “Updates available → Apply”.
-3. **Push‑only mode**: local updates sync out; remote updates don’t auto‑apply to the current browser, but are visible in the UI for manual restore.
-
-Expose this per‑workspace (and override per group).
+- **Mirror mode (default)**: linked windows converge automatically across devices (open/close/move/navigate/pin).
+- The product should still make live sync feel safe via good reconciliation, loop prevention, batching, and restore points, rather than by introducing a manual apply step.
 
 ### 2.3 Pinned tab as “label + control”
 
 - Each window gets a pinned `TabVault` tab whose **tab title** is a quick label + status (e.g., `Work ▸ Research · Linked · Online` or `Unlinked · Offline`).
 - Clicking the pinned tab shows the **full-screen dashboard + search UI** (this pinned tab *is* the primary dashboard surface).
-- Dashboard includes: `Linked/Unlinked`, `Sync Online/Offline`, `Mode Pull/Mirror`, and actions: “Save session → …”, “Link window → …”, “Unlink”, “Open Workspace/Group”, “Search”.
+- Dashboard includes: `Linked/Unlinked`, `Sync Online/Offline`, and actions: “Save session → …”, “Link window → …”, “Unlink”, “Open Workspace/Group”, “Search”.
 
 ### 2.4 Side panel vs pinned tab
 
@@ -209,8 +206,10 @@ Search index is built from this dataset (plus open + saved tabs) and persisted l
 
 ### 6.1 Transport
 
-- **WebSocket** for realtime updates.
+- **WebSocket** for realtime updates (default transport).
 - Fallback: periodic “pull missed updates” on reconnect (and on browser startup).
+- Keep the **server-backed sync path** as the primary reliability model: relay + mailbox + persistence.
+- Optional future optimization: add a **P2P fast path** only as a best-effort accelerator when two devices are online at the same time; it must not replace the server-backed catch-up path.
 
 ### 6.2 MV3 reliability strategy
 
@@ -350,7 +349,9 @@ Provide:
   - Persist critical in-memory SW state (e.g. pinned-tab/window linkage, suppression maps) in `chrome.storage.session` (or Dexie) and restore on startup
   - Prefer the pinned dashboard page as the long-lived sync/materializer owner (avoid keepalive hacks in the SW)
 - Loop prevention + reconciliation guard
-- Sync action modes (Pull default, Mirror optional)
+- Live sync safety and predictability for mirror mode
+  - make remote changes apply immediately without creating feedback loops
+  - ensure restore points and history make aggressive sync behavior recoverable
 - Rate limiting / tab storm protection (batch creates, “open N tabs gradually”, “open discarded”)
 - High-impact perf fixes (client)
   - Batch Yjs writes in `syncTabGroupFromWindow()` (one `wsDoc.transact()` per reconcile; update only changed tab entries/order; avoid “touching” `updatedAt` unless the tab actually changed).
@@ -402,7 +403,17 @@ Provide:
 
 **Exit criteria:** Chrome + Firefox builds; self-host docs complete; Docker image; CI passing; stable beta.
 
-### Phase 8 — Benchmarking + performance regression suite (post‑MVP, ongoing)
+### Phase 8 — Optional P2P fast path (nice-to-have, post‑beta)
+
+- Add an optional peer-to-peer transport path for devices that are simultaneously online, while keeping the server-backed websocket/bootstrap flow as the source of truth for persistence and catch-up.
+- Start with a narrow goal: faster direct propagation of Yjs updates between active devices; do not move auth, history retention, snapshots, or recovery guarantees onto the peer path.
+- Use the server for signaling/bootstrap and treat peer connectivity as best-effort (NAT / firewall failures must fall back cleanly to the normal server path).
+- Keep provider composition simple: websocket/server sync remains always available; peer sync is an additional acceleration layer, not a separate mode users have to reason about.
+- Add observability for peer success/fallback rates before deciding whether the complexity is worth keeping long-term.
+
+**Exit criteria:** when peers can connect, updates often arrive faster; when they cannot, the product behaves exactly like the server-only architecture with no data-loss or recovery regression.
+
+### Phase 9 — Benchmarking + performance regression suite (post‑MVP, ongoing)
 
 - Instrument + log core hot paths:
   - Reconcile: time in `syncTabGroupFromWindow()`, tabs touched, Yjs transactions per reconcile.
@@ -416,7 +427,7 @@ Provide:
 
 ---
 
-## 9) Future: workspace notes + split view
+## 10) Future: workspace notes + split view
 
 Ship v1 without notes; design now so it fits later:
 - Notes per workspace
@@ -426,7 +437,7 @@ Ship v1 without notes; design now so it fits later:
 
 ---
 
-## 10) Key risks + mitigations
+## 11) Key risks + mitigations
 
 - **MV3 background lifetime**: design for sleep/restart; don’t assume always-on sockets.
 - **Data bloat**: snapshot + checkpoint; retention settings.

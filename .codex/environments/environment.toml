@@ -1,0 +1,54 @@
+version = 1
+name = "tabber"
+
+[setup]
+script = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! command -v corepack >/dev/null 2>&1; then
+  echo "corepack is required (Node.js 20+)."
+  exit 1
+fi
+
+corepack enable >/dev/null 2>&1 || true
+corepack prepare pnpm@10.26.2 --activate
+pnpm install
+pnpm worktree:init
+pnpm worktree:doctor
+'''
+
+[[actions]]
+name = "Init Worktree"
+icon = "tool"
+command = "pnpm worktree:init"
+
+[[actions]]
+name = "Show Worktree Env"
+icon = "tool"
+command = "pnpm worktree:env"
+
+[[actions]]
+name = "Doctor"
+icon = "tool"
+command = "pnpm worktree:doctor"
+
+[[actions]]
+name = "Start Server"
+icon = "run"
+command = "pnpm dev:server"
+
+[[actions]]
+name = "Start Extension"
+icon = "run"
+command = "pnpm dev:extension"
+
+[[actions]]
+name = "Start Dev"
+icon = "run"
+command = "pnpm dev:worktree"
+
+[[actions]]
+name = "Typecheck"
+icon = "test"
+command = "pnpm typecheck"

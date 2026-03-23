@@ -2,6 +2,9 @@ import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 import { defineConfig } from "wxt";
 
+const devPort = parseInt(process.env.WXT_DEV_PORT ?? "3001", 10);
+const devOrigin = process.env.WXT_DEV_ORIGIN ?? `http://localhost:${devPort}`;
+
 export default defineConfig({
   srcDir: "src",
   modules: ["@wxt-dev/module-react"],
@@ -10,9 +13,15 @@ export default defineConfig({
   // violations and a blank dashboard in dev.
   dev: {
     server: {
-      port: 3001,
-      origin: "http://localhost:3001",
+      port: devPort,
+      origin: devOrigin,
     },
+  },
+  // This repo expects developers to load the unpacked extension manually in their own
+  // browser profile, which keeps dev mode worktree-safe and avoids auto-launch failures
+  // in headless/Codex-driven environments.
+  webExt: {
+    disabled: true,
   },
   manifest: {
     name: "Tabber",

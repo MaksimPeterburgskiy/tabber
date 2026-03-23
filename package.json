@@ -9,10 +9,16 @@
   },
   "scripts": {
     "dev": "turbo run dev",
+    "dev:server": "node ./scripts/worktree-env.mjs run-server",
+    "dev:extension": "node ./scripts/worktree-env.mjs run-extension",
+    "dev:worktree": "node ./scripts/worktree-env.mjs run-dev",
     "build": "turbo run build",
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
-    "typecheck": "turbo run typecheck"
+    "typecheck": "turbo run typecheck",
+    "worktree:init": "node ./scripts/worktree-env.mjs init",
+    "worktree:env": "node ./scripts/worktree-env.mjs env",
+    "worktree:doctor": "node ./scripts/worktree-env.mjs doctor"
   },
   "devDependencies": {
     "turbo": "^2.7.3"

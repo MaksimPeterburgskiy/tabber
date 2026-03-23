@@ -1,0 +1,49 @@
+// For format details, see https://aka.ms/devcontainer.json
+{
+  "$schema": "https://containers.dev/schemas/devContainer.schema.json",
+  "name": "tabber",
+
+  // Base image: Node.js + TypeScript (Debian Bookworm).
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:1-24-bookworm",
+
+  // Dev Container Features to add on top of the base image. More info: https://containers.dev/features
+  "features": {
+    // Shell + common dev tooling (git, ssh client, jq, etc.)
+    "ghcr.io/devcontainers/features/common-utils:2": {
+      "username": "node",
+      "installZsh": true,
+      "configureZshAsDefaultShell": true,
+      "installOhMyZsh": true,
+      "upgradePackages": false
+    },
+
+    // Handy for working with PRs / auth flows from inside the container.
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+
+  // Run as the non-root 'node' user (matches the base image).
+  "remoteUser": "node",
+
+  // Persist pnpm's content-addressable store across rebuilds (speeds up installs).
+  "mounts": [
+    "source=tabber-pnpm-store,target=/home/node/.local/share/pnpm/store,type=volume"
+  ],
+
+  // Tabber ports:
+  // - apps/server defaults to 3000
+  // - apps/extension (WXT dev server) is pinned to 3001
+  "forwardPorts": [3000, 3001],
+  "portsAttributes": {
+    "3000": { "label": "@tabber/server", "onAutoForward": "notify" },
+    "3001": { "label": "@tabber/extension (WXT dev)", "onAutoForward": "notify" }
+  },
+
+  // Make locally-installed shims/binaries available in VS Code terminals/tasks.
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:/home/node/.local/bin"
+  },
+
+  // Install deps using the repo's pinned pnpm version (package.json#packageManager).
+  "postCreateCommand": "export PATH=\"$HOME/.local/bin:$PATH\" && mkdir -p \"$HOME/.local/bin\" && corepack enable --install-directory \"$HOME/.local/bin\" && corepack prepare pnpm@10.26.2 --activate && pnpm install",
+
+}

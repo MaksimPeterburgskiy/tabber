@@ -10,10 +10,13 @@ dist/
 .env
 .env.local
 .env.*.local
+.worktree.env
 
 # IDE
 .idea/
-.vscode/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
 *.swp
 *.swo
 

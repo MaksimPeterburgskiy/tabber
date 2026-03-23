@@ -3,5 +3,17 @@
         "COBOL",
         "ACUCOBOL"
     ],
-    "djlint.showInstallError": false
+    "djlint.showInstallError": false,
+    "files.exclude": {
+        "**/.turbo": true,
+        "**/node_modules": true,
+        "apps/extension/.output": true,
+        "apps/extension/.wxt": true
+    },
+    "search.exclude": {
+        "**/.turbo": true,
+        "**/node_modules": true,
+        "apps/extension/.output": true,
+        "apps/extension/.wxt": true
+    }
 }

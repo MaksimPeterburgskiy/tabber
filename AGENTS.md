@@ -7,18 +7,29 @@ Tabber is a local-first browser extension for workspace and tab sync. The extens
 ## Setup commands
 
 - Install deps: `pnpm install`
-- Start all dev: `pnpm dev`
+- Initialize a fresh checkout/worktree: `pnpm worktree:init`
+- Start all dev for the current worktree: `pnpm dev:worktree`
+- Show current worktree env: `pnpm worktree:env`
+- Validate current worktree setup: `pnpm worktree:doctor`
 - Extension only: `pnpm turbo dev --filter @tabber/extension`
 - Server only: `pnpm turbo dev --filter @tabber/server`
 - Build: `pnpm build`
 - Typecheck: `pnpm typecheck`
 
+## Worktree-first workflow
+
+- This repo is optimized for multiple concurrent local Git worktrees.
+- In a fresh worktree, always run `pnpm worktree:init` before starting app processes.
+- Prefer `pnpm dev:server`, `pnpm dev:extension`, or `pnpm dev:worktree` over raw `pnpm dev` so each checkout keeps its own ports and sync token.
+- Use `pnpm worktree:env` or `pnpm worktree:doctor` to discover the current server URL, extension origin, and generated token for that worktree.
+- If Codex app local-environment actions are available, use the repo’s `.codex` actions instead of retyping equivalent commands.
+
 ## Turborepo
 
 - Root `dev/build/typecheck` are orchestrated via Turborepo (`turbo.json`) with local caching in `.turbo/` (remote caching not configured).
 - Run a subset with filters:
-  - `pnpm turbo dev --filter @tabber/extension`
-  - `pnpm turbo dev --filter @tabber/server`
+  - `pnpm dev:extension`
+  - `pnpm dev:server`
   - `pnpm turbo run build --filter @tabber/extension`
   - `pnpm turbo run typecheck --filter @tabber/server`
 
@@ -50,6 +61,7 @@ Tabber is a local-first browser extension for workspace and tab sync. The extens
 ## Testing instructions
 
 - Run `pnpm typecheck` before committing
+- Run `pnpm worktree:init` in a fresh worktree before manual testing
 - Load extension from `apps/extension/.output/chrome-mv3`
 - Server runs at `localhost:3000` by default
 

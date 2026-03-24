@@ -53,6 +53,7 @@ let syncOwnerActive = false;
 let rootHandle: InternalHandle | null = null;
 const workspaceHandles = new Map<string, InternalHandle>();
 const wsProviderOrigins = new WeakSet<object>();
+const BOOTSTRAP_TIMEOUT_MS = 5_000;
 
 function normalizeServerUrl(raw: string): string {
   return raw.replace(/\/+$/, "");
@@ -155,28 +156,41 @@ async function bootstrapHandleFromServer(
       bootstrapUrl.searchParams.set("stateVectorBase64", toBase64(stateVector));
     }
 
-    const response = await fetch(bootstrapUrl.toString(), {
-      headers: config.token
-        ? {
-            Authorization: `Bearer ${config.token}`,
-          }
-        : undefined,
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), BOOTSTRAP_TIMEOUT_MS) as unknown as number;
 
-    if (!response.ok) {
-      throw new Error(`Bootstrap failed (${response.status}) for ${handle.docName}`);
+    try {
+      const response = await fetch(bootstrapUrl.toString(), {
+        headers: config.token
+          ? {
+              Authorization: `Bearer ${config.token}`,
+            }
+          : undefined,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        throw new Error(`Bootstrap failed (${response.status}) for ${handle.docName}`);
+      }
+
+      const payload = (await response.json()) as {
+        updateBase64?: string | null;
+      };
+      if (!payload.updateBase64) return false;
+
+      const update = fromBase64(payload.updateBase64);
+      if (update.length === 0) return false;
+
+      Y.applyUpdate(handle.doc, update, createOrigin("bootstrap-remote"));
+      return true;
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new Error(`Bootstrap timed out after ${BOOTSTRAP_TIMEOUT_MS}ms for ${handle.docName}`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
     }
-
-    const payload = (await response.json()) as {
-      updateBase64?: string | null;
-    };
-    if (!payload.updateBase64) return false;
-
-    const update = fromBase64(payload.updateBase64);
-    if (update.length === 0) return false;
-
-    Y.applyUpdate(handle.doc, update, createOrigin("bootstrap-remote"));
-    return true;
   })().finally(() => {
     handle.bootstrapPromise = null;
   });

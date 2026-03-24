@@ -359,6 +359,10 @@ const workspaceListenerCleanup = new Map<string, () => void>();
 let rootListenerCleanup: (() => void) | null = null;
 const groupWorkspaceCache = new Map<string, string>();
 
+function isMaterializerActivationCurrent(expectedActivationId: number): boolean {
+  return materializerActive && expectedActivationId === materializerActivationId;
+}
+
 function mergeUpdateCause(
   current: TabberDocUpdateCause | null | undefined,
   incoming: TabberDocUpdateCause | null | undefined
@@ -714,14 +718,20 @@ function scheduleMaterializeWorkspace(
   workspaceMaterializeTimers.set(workspaceId, timer);
 }
 
-async function ensureWorkspaceListenersMatchRoot(): Promise<void> {
+async function ensureWorkspaceListenersMatchRoot(
+  expectedActivationId: number = materializerActivationId
+): Promise<void> {
+  if (!isMaterializerActivationCurrent(expectedActivationId)) return;
   const root = await getRootDocHandle();
+  if (!isMaterializerActivationCurrent(expectedActivationId)) return;
   const workspaceIds = new Set(Array.from(getRootWorkspaceMap(root.doc).keys()));
 
   // Add listeners for new workspaces.
   for (const workspaceId of workspaceIds) {
+    if (!isMaterializerActivationCurrent(expectedActivationId)) return;
     if (workspaceListenerCleanup.has(workspaceId)) continue;
     const ws = await getWorkspaceDocHandle(workspaceId);
+    if (!isMaterializerActivationCurrent(expectedActivationId)) return;
     const onUpdate = (_update: Uint8Array, origin: unknown) =>
       scheduleMaterializeWorkspace(workspaceId, classifyTabberDocUpdateOrigin(origin));
     ws.doc.on("update", onUpdate);
@@ -735,6 +745,7 @@ async function ensureWorkspaceListenersMatchRoot(): Promise<void> {
 
   // Remove listeners for deleted workspaces and clear their materialized tables.
   for (const [workspaceId, cleanup] of workspaceListenerCleanup.entries()) {
+    if (!isMaterializerActivationCurrent(expectedActivationId)) return;
     if (workspaceIds.has(workspaceId)) continue;
     cleanup();
     workspaceListenerCleanup.delete(workspaceId);
@@ -760,14 +771,14 @@ async function startYjsMaterializer(): Promise<void> {
   if (!materializerActive || activationId !== materializerActivationId) return;
   const onRootUpdate = (_update: Uint8Array, origin: unknown) => {
     scheduleMaterializeRoot(classifyTabberDocUpdateOrigin(origin));
-    void ensureWorkspaceListenersMatchRoot().catch((err) =>
+    void ensureWorkspaceListenersMatchRoot(activationId).catch((err) =>
       console.warn("[Tabber] Failed to sync workspace listeners:", err)
     );
   };
   root.doc.on("update", onRootUpdate);
   rootListenerCleanup = () => root.doc.off("update", onRootUpdate);
 
-  await ensureWorkspaceListenersMatchRoot();
+  await ensureWorkspaceListenersMatchRoot(activationId);
   if (!materializerActive || activationId !== materializerActivationId) {
     rootListenerCleanup?.();
     rootListenerCleanup = null;
@@ -783,7 +794,7 @@ async function startYjsMaterializer(): Promise<void> {
   materializerSettleTimer = setTimeout(() => {
     materializerSettleTimer = undefined;
     if (!materializerActive) return;
-    void ensureWorkspaceListenersMatchRoot().catch((err) =>
+    void ensureWorkspaceListenersMatchRoot(activationId).catch((err) =>
       console.warn("[Tabber] Failed to re-sync workspace listeners after activation:", err)
     );
     scheduleMaterializeRoot({

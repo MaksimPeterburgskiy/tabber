@@ -896,6 +896,7 @@ export default defineBackground(() => {
 
     if (type === "tabber:settings-updated") {
       return configureYjsSyncFromSettings()
+        .then(async () => scheduleAutoUpdateForAllLinked("settings-updated"))
         .catch((err) => {
           console.warn("[Tabber] Failed to reconfigure sync:", err);
         });

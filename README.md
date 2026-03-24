@@ -46,6 +46,9 @@ This creates a local `.worktree.env` file at the repo root with worktree-specifi
 - `WXT_DEV_ORIGIN`
 - `TABBER_SYNC_TOKEN`
 - `TABBER_SERVER_URL`
+- `VITE_TABBER_DEFAULT_SELF_HOST_MODE`
+- `VITE_TABBER_DEFAULT_SELF_HOST_SERVER_URL`
+- `VITE_TABBER_DEFAULT_SELF_HOST_AUTH_TOKEN`
 
 `slot 0` keeps the default `3000/3001` pair for the primary checkout. Linked worktrees derive a stable non-zero slot and get their own `PORT` and `WXT_DEV_PORT`, which avoids collisions when multiple worktrees are running at once.
 
@@ -64,6 +67,7 @@ Use these worktree-aware entrypoints instead of raw `pnpm dev` when you want eac
 ```bash
 pnpm dev:server
 pnpm dev:extension
+pnpm dev:pair
 pnpm dev:worktree
 pnpm worktree:env
 pnpm worktree:doctor
@@ -127,7 +131,23 @@ pnpm dev:worktree
 
 The second worktree gets its own derived port pair, so both server and WXT dev processes can run at the same time without clashing on `localhost`.
 
-The WXT runner is configured not to auto-open a browser during development. Start `pnpm dev:extension`, then load the unpacked extension from `apps/extension/.output/chrome-mv3` or `apps/extension/.output/chrome-mv3-dev` in the browser profile you want to test.
+When Google Chrome is installed, `pnpm dev:extension` will auto-launch a Chrome profile with the extension loaded through WXT. The profile data is kept under `apps/extension/.wxt/chrome-data` so repeated runs stay isolated to the current worktree. If you prefer manual loading instead, you can still use the unpacked output in `apps/extension/.output/chrome-mv3-dev`.
+
+For sync testing on one machine, use:
+
+```bash
+pnpm dev:pair
+```
+
+That starts two paired WXT browser sessions from the same checkout and opens two isolated Chrome profiles, each with the extension loaded from the current worktree. Each session uses its own Chrome profile dir and its own WXT output dir, which keeps refreshes from clobbering the other profile’s dev build. Pair mode resets those two Chrome profile dirs at startup so you get a clean two-browser sync test instead of accumulated unpacked extensions from older runs. The pair launcher does not force `http://localhost:3001/dashboard.html`, so each profile starts as a clean browser window with the extension available and you can drive the workflow from the extension itself. This is the easiest way to simulate two separate devices or browser profiles locally.
+
+Fresh dev profiles also default to self-host mode using the current worktree server URL and generated token from `.worktree.env`, so `pnpm dev:pair` comes up ready to talk to the local sync server. Hosted sync is not wired up yet, so non-self-host mode will not sync across browsers.
+
+If you need to confirm the token and URL being used, run:
+
+```bash
+pnpm worktree:doctor
+```
 
 ### Codex app local environments
 
@@ -144,6 +164,7 @@ The same setup also exposes project actions for:
 - `Doctor`
 - `Start Server`
 - `Start Extension`
+- `Start Sync Pair`
 - `Start Dev`
 - `Typecheck`
 
@@ -156,8 +177,11 @@ The committed `.vscode/tasks.json` exposes the same workflow through tasks:
 - `Worktree: Doctor`
 - `Dev: Server`
 - `Dev: Extension`
+- `Dev: Pair`
 - `Dev: Both`
 - `Typecheck`
+
+The committed `.vscode/launch.json` makes `Tabber: Launch Sync Pair` the default extension-oriented launch path in VS Code.
 
 ## License
 

@@ -10,11 +10,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, "..");
 const ENV_FILE = path.join(ROOT_DIR, ".worktree.env");
+const PAIR_PROFILE_A_DIR = path.join(ROOT_DIR, "apps/extension/.wxt/chrome-data/profile-a");
+const PAIR_PROFILE_B_DIR = path.join(ROOT_DIR, "apps/extension/.wxt/chrome-data/profile-b");
 const DEFAULT_SERVER_PORT = 3000;
 const DEFAULT_WXT_PORT = 3001;
 const PORT_STEP = 10;
 const MAX_SLOT = 999;
 const PNPM_VERSION = "10.26.2";
+let activeProcesses = [];
+let forwardedSignal = false;
 
 function main() {
   const command = process.argv[2] ?? "help";
@@ -34,6 +38,9 @@ function main() {
       break;
     case "run-extension":
       runPnpmCommand(["turbo", "run", "dev", "--filter", "@tabber/extension"]);
+      break;
+    case "run-pair":
+      void runExtensionPair();
       break;
     case "run-dev":
       runPnpmCommand(["turbo", "run", "dev", "--filter", "@tabber/server", "--filter", "@tabber/extension"]);
@@ -80,19 +87,29 @@ async function doctorCommand() {
 function runPnpmCommand(args) {
   const info = ensureWorktreeEnv();
   const env = {
-    ...process.env,
     ...loadEnvFile(ENV_FILE),
+    ...process.env,
   };
+  const isWindows = process.platform === "win32";
 
   console.log(`Using ${info.worktreeName} on ${env.TABBER_SERVER_URL} and ${env.WXT_DEV_ORIGIN}.`);
 
   const child = spawn(getPnpmCommand(), args, {
     cwd: ROOT_DIR,
+    detached: !isWindows,
     env,
     stdio: "inherit",
   });
+  activeProcesses = [];
+  trackProcess(child, !isWindows);
+  forwardedSignal = false;
+
+  const cleanupSignals = registerSignalForwarding();
 
   child.on("exit", (code, signal) => {
+    cleanupSignals();
+    activeProcesses = [];
+
     if (signal) {
       process.kill(process.pid, signal);
       return;
@@ -102,9 +119,183 @@ function runPnpmCommand(args) {
   });
 
   child.on("error", (error) => {
+    cleanupSignals();
+    activeProcesses = [];
     console.error("Failed to start pnpm:", error);
     process.exit(1);
   });
+}
+
+async function runExtensionPair() {
+  const info = ensureWorktreeEnv();
+  const env = {
+    ...loadEnvFile(ENV_FILE),
+    ...process.env,
+  };
+  const isWindows = process.platform === "win32";
+  const secondaryWxtPort = info.wxtPort + 1;
+  const secondaryWxtOrigin = `http://localhost:${secondaryWxtPort}`;
+
+  console.log(`Using ${info.worktreeName} on ${env.TABBER_SERVER_URL} and ${env.WXT_DEV_ORIGIN}.`);
+  console.log("Starting two WXT browser sessions with isolated Chrome profiles for sync testing.");
+
+  resetPairProfileDir(PAIR_PROFILE_A_DIR);
+  resetPairProfileDir(PAIR_PROFILE_B_DIR);
+
+  activeProcesses = [];
+  forwardedSignal = false;
+  const cleanupSignals = registerSignalForwarding();
+  let failed = false;
+
+  const fail = (message, error) => {
+    if (failed) return;
+    failed = true;
+    console.error(message, error ?? "");
+    shutdownActiveProcesses("SIGTERM");
+    setTimeout(() => process.exit(1), 100);
+  };
+
+  startExtensionDevSession(
+    {
+      ...env,
+      TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data/profile-a",
+      TABBER_WXT_OUT_DIR: "./.output-pair-a",
+      WXT_DEV_PORT: String(info.wxtPort),
+    },
+    info.wxtPort,
+    isWindows,
+    "A",
+    cleanupSignals,
+    fail
+  );
+
+  try {
+    await waitForPort(String(info.wxtPort), 15000);
+    await waitForFile(path.join(ROOT_DIR, "apps/extension/.output-pair-a/chrome-mv3-dev/manifest.json"), 15000);
+    console.log("Opened Chrome profile A through WXT.");
+
+    startExtensionDevSession(
+      {
+        ...env,
+        TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data/profile-b",
+        TABBER_WXT_OUT_DIR: "./.output-pair-b",
+        WXT_DEV_ORIGIN: secondaryWxtOrigin,
+        WXT_DEV_PORT: String(secondaryWxtPort),
+      },
+      secondaryWxtPort,
+      isWindows,
+      "B",
+      cleanupSignals,
+      fail
+    );
+
+    await waitForPort(String(secondaryWxtPort), 15000);
+    await waitForFile(path.join(ROOT_DIR, "apps/extension/.output-pair-b/chrome-mv3-dev/manifest.json"), 15000);
+    console.log("Opened Chrome sync pair through WXT.");
+  } catch (error) {
+    fail("Failed to start the Chrome sync pair.", error);
+  }
+}
+
+function registerSignalForwarding() {
+  const forward = (signal) => {
+    if (activeProcesses.length === 0) return;
+    if (forwardedSignal) return;
+
+    forwardedSignal = true;
+    shutdownActiveProcesses(signal);
+  };
+
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+
+  for (const signal of signals) {
+    process.on(signal, forward);
+  }
+
+  return () => {
+    for (const signal of signals) {
+      process.off(signal, forward);
+    }
+  };
+}
+
+function trackProcess(child, useProcessGroup) {
+  const record = { child, useProcessGroup };
+  activeProcesses.push(record);
+
+  child.on("exit", () => {
+    activeProcesses = activeProcesses.filter((entry) => entry !== record);
+  });
+
+  return record;
+}
+
+function shutdownActiveProcesses(signal) {
+  for (const record of [...activeProcesses]) {
+    terminateProcess(record, signal);
+  }
+}
+
+function shutdownAuxiliaryProcesses() {
+  for (const record of [...activeProcesses].slice(1)) {
+    terminateProcess(record, "SIGTERM");
+  }
+}
+
+function startExtensionDevSession(env, port, isWindows, label, cleanupSignals, fail) {
+  const child = spawn(getPnpmCommand(), ["dev", "--", "--port", String(port)], {
+    cwd: path.join(ROOT_DIR, "apps/extension"),
+    detached: !isWindows,
+    env,
+    stdio: "inherit",
+  });
+  trackProcess(child, !isWindows);
+
+  child.on("exit", (code, signal) => {
+    if (forwardedSignal) return;
+
+    cleanupSignals();
+    shutdownAuxiliaryProcesses();
+
+    if (signal) {
+      process.kill(process.pid, signal);
+      return;
+    }
+
+    if ((code ?? 0) !== 0) {
+      fail(`WXT session ${label} exited unexpectedly.`, code);
+      return;
+    }
+
+    process.exit(code ?? 0);
+  });
+
+  child.on("error", (error) => {
+    cleanupSignals();
+    shutdownAuxiliaryProcesses();
+    fail(`Failed to start WXT session ${label}.`, error);
+  });
+
+  return child;
+}
+
+function terminateProcess(record, signal) {
+  const { child, useProcessGroup } = record;
+  if (!child || child.killed) return;
+
+  try {
+    if (useProcessGroup && process.platform !== "win32") {
+      process.kill(-child.pid, signal);
+    } else {
+      child.kill(signal);
+    }
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // Ignore shutdown races.
+    }
+  }
 }
 
 function ensureWorktreeEnv() {
@@ -231,6 +422,9 @@ function renderEnvFile(info) {
     `WXT_DEV_ORIGIN=${info.wxtOrigin}`,
     `TABBER_SYNC_TOKEN=${info.syncToken}`,
     `TABBER_SERVER_URL=${info.serverUrl}`,
+    "VITE_TABBER_DEFAULT_SELF_HOST_MODE=1",
+    `VITE_TABBER_DEFAULT_SELF_HOST_SERVER_URL=${info.serverUrl}`,
+    `VITE_TABBER_DEFAULT_SELF_HOST_AUTH_TOKEN=${info.syncToken}`,
     "",
   ].join("\n");
 }
@@ -316,12 +510,64 @@ function checkPort(portValue) {
   });
 }
 
+function waitForPort(portValue, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+
+  return new Promise((resolve, reject) => {
+    const check = async () => {
+      const state = await checkPort(portValue);
+      if (state === "busy") {
+        resolve();
+        return;
+      }
+
+      if (Date.now() >= deadline) {
+        reject(new Error(`Timed out waiting for port ${portValue}`));
+        return;
+      }
+
+      setTimeout(check, 200);
+    };
+
+    void check();
+  });
+}
+
+function waitForFile(filePath, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+
+  return new Promise((resolve, reject) => {
+    const check = () => {
+      if (fs.existsSync(filePath)) {
+        resolve();
+        return;
+      }
+
+      if (Date.now() >= deadline) {
+        reject(new Error(`Timed out waiting for ${path.relative(ROOT_DIR, filePath)}`));
+        return;
+      }
+
+      setTimeout(check, 200);
+    };
+
+    check();
+  });
+}
+
+function resetPairProfileDir(profileDir) {
+  fs.rmSync(profileDir, { force: true, recursive: true });
+  fs.mkdirSync(profileDir, { recursive: true });
+}
+
 function printHelp(invalidCommand) {
   if (invalidCommand) {
     console.error(`Unknown command: ${invalidCommand}`);
   }
 
-  console.log("Usage: node scripts/worktree-env.mjs <init|env|doctor|run-server|run-extension|run-dev>");
+  console.log(
+    "Usage: node scripts/worktree-env.mjs <init|env|doctor|run-server|run-extension|run-pair|run-dev>"
+  );
   console.log(`pnpm is expected via Corepack using packageManager pnpm@${PNPM_VERSION}.`);
 }
 

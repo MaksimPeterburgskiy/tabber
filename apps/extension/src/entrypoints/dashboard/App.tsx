@@ -47,8 +47,10 @@ import {
     useWindowMapping,
     useWindowMappingByBrowserId,
 } from "@/lib";
+import { setYjsMaterializerActive } from "@/lib/db";
+import { startTabberSyncOwnerLease } from "@/lib/syncOwner";
 import { cn } from "@/lib/utils";
-import { setTabberSyncConfig, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
+import { setTabberSyncConfig, setTabberSyncOwnerActive, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
 import { SettingsPanel } from "./SettingsPanel";
 
 interface CurrentTab {
@@ -138,12 +140,42 @@ function AppContent() {
   useEffect(() => {
     if (!settings) return;
     const serverUrl = settings.selfHostMode ? tabberWsSyncBaseUrlFromServerBaseUrl(settings.selfHostServerUrl) : "";
-    setTabberSyncConfig({
+    void setTabberSyncConfig({
       enabled: settings.selfHostMode && !!serverUrl,
       serverUrl,
       token: settings.selfHostAuthToken,
     });
   }, [settings]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let stopLease: (() => Promise<void>) | null = null;
+
+    void startTabberSyncOwnerLease({
+      role: "dashboard",
+      onOwnershipChange: async (isOwner) => {
+        await setTabberSyncOwnerActive(isOwner);
+        await setYjsMaterializerActive(isOwner);
+      },
+    })
+      .then((controller) => {
+        if (cancelled) {
+          void controller.stop();
+          return;
+        }
+        stopLease = controller.stop;
+      })
+      .catch((error) => {
+        console.warn("[Tabber] Failed to start dashboard sync ownership:", error);
+      });
+
+    return () => {
+      cancelled = true;
+      if (stopLease) {
+        void stopLease();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     loadCurrentTabs();

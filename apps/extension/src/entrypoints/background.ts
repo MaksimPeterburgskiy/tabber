@@ -11,12 +11,14 @@ import {
     getWindowMappingByBrowserId,
     linkWindowToTabGroup,
     recordWorkspaceVisitForGroup,
+    setYjsMaterializerActive,
     syncTabGroupFromWindow,
     unlinkWindowByBrowserId,
 } from "@/lib/db";
 import { subscribeDbInvalidated } from "@/lib/dbBroadcast";
+import { startTabberSyncOwnerLease } from "@/lib/syncOwner";
 import { syncWindowFromTabGroup } from "@/lib/windowAutoUpdate";
-import { setTabberSyncConfig, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
+import { setTabberSyncConfig, setTabberSyncOwnerActive, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
 
 const DASHBOARD_PATH = "/dashboard.html";
 const RECONCILE_DEBOUNCE_MS = 150;
@@ -36,10 +38,65 @@ interface EnsurePinnedRetryState {
 
 const ensurePinnedRetryState = new Map<number, EnsurePinnedRetryState>();
 
+interface PersistedAutoUpdateRetryState {
+  groupId: string;
+  reason: string;
+  notBefore: number;
+}
+
+interface PersistedReconcileState {
+  pending: boolean;
+  lastRequestedAtMs: number;
+  lastReason: string;
+}
+
+interface PersistedDetachedTabContext {
+  oldWindowId: number;
+  oldLinkedGroupId?: string;
+  detachedAt: number;
+}
+
+interface PersistedBackgroundRuntimeState {
+  dashboardTabIdByWindowId: Array<[number, number]>;
+  ensurePinnedLastActivatedEnsureMs: Array<[number, number]>;
+  ensurePinnedRetryState: Array<[number, EnsurePinnedRetryState]>;
+  reconcileSuppressUntilMs: Array<[number, number]>;
+  autoUpdateSuppressUntilMs: Array<[number, number]>;
+  detachedTabs: Array<[number, PersistedDetachedTabContext]>;
+  autoUpdateRetryState: Array<[number, PersistedAutoUpdateRetryState]>;
+  reconcileStateByWindowId: Array<[number, PersistedReconcileState]>;
+}
+
+const BACKGROUND_RUNTIME_STATE_KEY = "tabber:background-runtime-state";
+let runtimeStatePersistPromise: Promise<void> | null = null;
+
+type StorageAreaLike = Pick<Browser.storage.StorageArea, "get" | "set">;
+
+function getSessionStorageArea(): StorageAreaLike {
+  const sessionArea = (browser.storage as unknown as {
+    session?: Browser.storage.StorageArea;
+  }).session;
+  return sessionArea ?? browser.storage.local;
+}
+
+function mapToArray<V>(map: Map<number, V>): Array<[number, V]> {
+  return Array.from(map.entries());
+}
+
+function mapFromArray<V>(entries: Array<[number, V]> | undefined, target: Map<number, V>): void {
+  target.clear();
+  if (!entries) return;
+  for (const [key, value] of entries) {
+    if (typeof key === "number" && Number.isFinite(key)) {
+      target.set(key, value);
+    }
+  }
+}
+
 async function configureYjsSyncFromSettings(): Promise<void> {
   const settings = await getAppSettings({ allowCache: false });
   const serverUrl = settings.selfHostMode ? tabberWsSyncBaseUrlFromServerBaseUrl(settings.selfHostServerUrl) : "";
-  setTabberSyncConfig({
+  await setTabberSyncConfig({
     enabled: settings.selfHostMode && !!serverUrl,
     serverUrl,
     token: settings.selfHostAuthToken,
@@ -94,6 +151,7 @@ function computeEnsurePinnedRetryDelayMs(attempts: number): number {
 // Clear any retry state and cancel a scheduled retry alarm for this window.
 async function clearEnsurePinnedRetry(windowId: number): Promise<void> {
   ensurePinnedRetryState.delete(windowId);
+  persistBackgroundRuntimeStateSoon();
   if ("alarms" in browser) {
     await browser.alarms.clear(getEnsurePinnedAlarmName(windowId));
   }
@@ -114,6 +172,7 @@ async function scheduleEnsurePinnedRetry(windowId: number): Promise<void> {
 
   const attempts = (existing?.attempts ?? 0) + 1;
   ensurePinnedRetryState.set(windowId, { attempts, until });
+  persistBackgroundRuntimeStateSoon();
 
   const delayMs = computeEnsurePinnedRetryDelayMs(attempts);
   await browser.alarms.create(getEnsurePinnedAlarmName(windowId), { when: now + delayMs });
@@ -232,8 +291,10 @@ async function ensurePinnedTabInWindowOnce(
 
       // Cached tab moved to another window or navigated; clear stale cache and fall back to a fresh query.
       dashboardTabIdByWindowId.delete(windowId);
+      persistBackgroundRuntimeStateSoon();
     } catch {
       dashboardTabIdByWindowId.delete(windowId);
+      persistBackgroundRuntimeStateSoon();
     }
   }
 
@@ -243,6 +304,7 @@ async function ensurePinnedTabInWindowOnce(
   if (existingDashboard?.id !== undefined) {
     const dashboardTabId = existingDashboard.id;
     dashboardTabIdByWindowId.set(windowId, dashboardTabId);
+    persistBackgroundRuntimeStateSoon();
 
     const extras = dashboardTabs.filter((t) => t.id !== undefined && t.id !== dashboardTabId);
     if (extras.length > 0) {
@@ -274,11 +336,13 @@ async function ensurePinnedTabInWindowOnce(
   });
   if (created.id !== undefined) {
     dashboardTabIdByWindowId.set(windowId, created.id);
+    persistBackgroundRuntimeStateSoon();
   } else {
     const createdTabs = await findDashboardTabsInWindow(windowId);
     const createdDashboard = createdTabs[0];
     if (createdDashboard?.id !== undefined) {
       dashboardTabIdByWindowId.set(windowId, createdDashboard.id);
+      persistBackgroundRuntimeStateSoon();
     }
   }
   if (focusWindow) {
@@ -347,6 +411,7 @@ const autoUpdateActiveWindows = new Set<number>();
 const reconcileSuppressUntilMs = new Map<number, number>();
 const autoUpdateSuppressUntilMs = new Map<number, number>();
 const autoUpdateRetryTimers = new Map<number, number>();
+const autoUpdateRetryState = new Map<number, PersistedAutoUpdateRetryState>();
 
 interface ReconcileState {
   pending: boolean;
@@ -371,8 +436,111 @@ function getReconcileState(windowId: number): ReconcileState {
   return created;
 }
 
+function snapshotBackgroundRuntimeState(): PersistedBackgroundRuntimeState {
+  return {
+    dashboardTabIdByWindowId: mapToArray(dashboardTabIdByWindowId),
+    ensurePinnedLastActivatedEnsureMs: mapToArray(ensurePinnedLastActivatedEnsureMs),
+    ensurePinnedRetryState: mapToArray(ensurePinnedRetryState),
+    reconcileSuppressUntilMs: mapToArray(reconcileSuppressUntilMs),
+    autoUpdateSuppressUntilMs: mapToArray(autoUpdateSuppressUntilMs),
+    detachedTabs: mapToArray(detachedTabs),
+    autoUpdateRetryState: mapToArray(autoUpdateRetryState),
+    reconcileStateByWindowId: Array.from(reconcileStateByWindowId.entries()).map(([windowId, state]) => [
+      windowId,
+      {
+        pending: state.pending,
+        lastRequestedAtMs: state.lastRequestedAtMs,
+        lastReason: state.lastReason,
+      },
+    ]),
+  };
+}
+
+function persistBackgroundRuntimeStateSoon(): void {
+  if (runtimeStatePersistPromise) return;
+  runtimeStatePersistPromise = Promise.resolve()
+    .then(async () => {
+      const storageArea = getSessionStorageArea();
+      await storageArea.set({
+        [BACKGROUND_RUNTIME_STATE_KEY]: snapshotBackgroundRuntimeState(),
+      });
+    })
+    .catch((error) => {
+      console.warn("[Tabber] Failed to persist background runtime state:", error);
+    })
+    .finally(() => {
+      runtimeStatePersistPromise = null;
+    });
+}
+
+function scheduleAutoUpdateRetryTimer(windowId: number, state: PersistedAutoUpdateRetryState): void {
+  const existing = autoUpdateRetryTimers.get(windowId);
+  if (existing) clearTimeout(existing);
+
+  const delayMs = Math.max(state.notBefore - Date.now(), 0);
+  const timer = setTimeout(() => {
+    autoUpdateRetryTimers.delete(windowId);
+    void requestAutoUpdate(windowId, state.groupId, `${state.reason}:retry`).catch(() => undefined);
+  }, delayMs) as unknown as number;
+
+  autoUpdateRetryTimers.set(windowId, timer);
+}
+
+async function restoreBackgroundRuntimeState(): Promise<void> {
+  const storageArea = getSessionStorageArea();
+  const raw = await storageArea.get(BACKGROUND_RUNTIME_STATE_KEY);
+  const persisted = raw[BACKGROUND_RUNTIME_STATE_KEY] as Partial<PersistedBackgroundRuntimeState> | undefined;
+  if (!persisted || typeof persisted !== "object") return;
+
+  mapFromArray(persisted.dashboardTabIdByWindowId, dashboardTabIdByWindowId);
+  mapFromArray(persisted.ensurePinnedLastActivatedEnsureMs, ensurePinnedLastActivatedEnsureMs);
+  mapFromArray(persisted.ensurePinnedRetryState, ensurePinnedRetryState);
+  mapFromArray(persisted.reconcileSuppressUntilMs, reconcileSuppressUntilMs);
+  mapFromArray(persisted.autoUpdateSuppressUntilMs, autoUpdateSuppressUntilMs);
+  mapFromArray(persisted.detachedTabs, detachedTabs);
+  mapFromArray(persisted.autoUpdateRetryState, autoUpdateRetryState);
+
+  reconcileStateByWindowId.clear();
+  for (const [windowId, state] of persisted.reconcileStateByWindowId ?? []) {
+    if (typeof windowId !== "number" || !state) continue;
+    reconcileStateByWindowId.set(windowId, {
+      pending: !!state.pending,
+      running: false,
+      lastRequestedAtMs: state.lastRequestedAtMs ?? 0,
+      lastReason: state.lastReason ?? "restored",
+    });
+  }
+
+  const now = Date.now();
+  for (const [windowId, until] of reconcileSuppressUntilMs.entries()) {
+    if (until <= now) reconcileSuppressUntilMs.delete(windowId);
+  }
+  for (const [windowId, until] of autoUpdateSuppressUntilMs.entries()) {
+    if (until <= now) autoUpdateSuppressUntilMs.delete(windowId);
+  }
+  for (const [tabId, detached] of detachedTabs.entries()) {
+    if (now - detached.detachedAt > 10_000) detachedTabs.delete(tabId);
+  }
+  for (const [windowId, retry] of ensurePinnedRetryState.entries()) {
+    if (retry.until <= now) ensurePinnedRetryState.delete(windowId);
+  }
+
+  for (const [windowId, state] of autoUpdateRetryState.entries()) {
+    if (state.notBefore <= now) {
+      scheduleAutoUpdateRetryTimer(windowId, state);
+      continue;
+    }
+    scheduleAutoUpdateRetryTimer(windowId, state);
+  }
+
+  for (const [windowId, state] of reconcileStateByWindowId.entries()) {
+    if (state.pending) scheduleReconcileTimer(windowId);
+  }
+}
+
 function suppressReconcileForWindow(windowId: number, durationMs: number): void {
   reconcileSuppressUntilMs.set(windowId, Date.now() + durationMs);
+  persistBackgroundRuntimeStateSoon();
 }
 
 function isReconcileSuppressedForWindow(windowId: number): boolean {
@@ -380,6 +548,7 @@ function isReconcileSuppressedForWindow(windowId: number): boolean {
   if (until === undefined) return false;
   if (Date.now() > until) {
     reconcileSuppressUntilMs.delete(windowId);
+    persistBackgroundRuntimeStateSoon();
     return false;
   }
   return true;
@@ -387,6 +556,7 @@ function isReconcileSuppressedForWindow(windowId: number): boolean {
 
 function suppressAutoUpdateForWindow(windowId: number, durationMs: number): void {
   autoUpdateSuppressUntilMs.set(windowId, Date.now() + durationMs);
+  persistBackgroundRuntimeStateSoon();
 }
 
 function isAutoUpdateSuppressedForWindow(windowId: number): boolean {
@@ -394,6 +564,7 @@ function isAutoUpdateSuppressedForWindow(windowId: number): boolean {
   if (until === undefined) return false;
   if (Date.now() > until) {
     autoUpdateSuppressUntilMs.delete(windowId);
+    persistBackgroundRuntimeStateSoon();
     return false;
   }
   return true;
@@ -409,6 +580,7 @@ function cancelReconcile(windowId: number): void {
 function clearReconcileState(windowId: number): void {
   cancelReconcile(windowId);
   reconcileStateByWindowId.delete(windowId);
+  persistBackgroundRuntimeStateSoon();
 }
 
 function scheduleReconcileTimer(windowId: number): void {
@@ -450,11 +622,13 @@ async function runReconcile(windowId: number): Promise<void> {
 
   state.pending = false;
   state.running = true;
+  persistBackgroundRuntimeStateSoon();
   const reason = state.lastReason;
   try {
     await reconcileLinkedWindow(windowId, reason);
   } finally {
     state.running = false;
+    persistBackgroundRuntimeStateSoon();
     // If we got additional events while running, schedule another pass.
     scheduleReconcileTimer(windowId);
   }
@@ -477,17 +651,16 @@ async function runExclusiveAutoUpdateForWindow(windowId: number, fn: () => Promi
 }
 
 function scheduleAutoUpdateRetry(windowId: number, groupId: string, reason: string): void {
-  if (autoUpdateRetryTimers.has(windowId)) return;
-
   const until = autoUpdateSuppressUntilMs.get(windowId);
-  const delayMs = Math.max((until ?? Date.now()) - Date.now(), 0) + 50;
-
-  const timer = setTimeout(() => {
-    autoUpdateRetryTimers.delete(windowId);
-    requestAutoUpdate(windowId, groupId, `${reason}:retry`).catch(() => undefined);
-  }, delayMs) as unknown as number;
-
-  autoUpdateRetryTimers.set(windowId, timer);
+  const baseDelayMs = reason.includes("tabs-not-editable") ? 500 : 50;
+  const state: PersistedAutoUpdateRetryState = {
+    groupId,
+    reason,
+    notBefore: Math.max(until ?? Date.now(), Date.now()) + baseDelayMs,
+  };
+  autoUpdateRetryState.set(windowId, state);
+  persistBackgroundRuntimeStateSoon();
+  scheduleAutoUpdateRetryTimer(windowId, state);
 }
 
 // Debounce reconcile runs for a window so bursts of tab events coalesce into a single sync.
@@ -499,6 +672,7 @@ function scheduleReconcile(windowId: number, reason: string): void {
   state.pending = true;
   state.lastRequestedAtMs = Date.now();
   state.lastReason = reason;
+  persistBackgroundRuntimeStateSoon();
 
   if (
     reason === "tab-created" ||
@@ -534,6 +708,8 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
       if (!group.autoUpdate) return;
 
       cancelReconcile(windowId);
+      autoUpdateRetryState.delete(windowId);
+      persistBackgroundRuntimeStateSoon();
 
       console.debug(`[Tabber] Auto-updating window ${windowId} (${reason}) <- group ${groupId}`);
       autoUpdateActiveWindows.add(windowId);
@@ -551,15 +727,15 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
       const message = String(err);
       if (message.includes("Tab group not found:")) {
         console.warn(`[Tabber] Unlinking window ${windowId} after auto-update failure:`, message);
+        autoUpdateRetryState.delete(windowId);
+        persistBackgroundRuntimeStateSoon();
         await unlinkWindowByBrowserId(windowId).catch(() => undefined);
         return;
       }
 
       if (isTabsCannotBeEditedError(err)) {
         // Tab strip is in a transient "dragging" state; retry shortly.
-        setTimeout(() => {
-          void requestAutoUpdate(windowId, groupId, "retry-tabs-not-editable").catch(() => undefined);
-        }, 500);
+        scheduleAutoUpdateRetry(windowId, groupId, "retry-tabs-not-editable");
         return;
       }
 
@@ -613,18 +789,23 @@ async function reconcileLinkedWindow(windowId: number, reason: string): Promise<
   }
 }
 
-// On startup: ensure sessions exist for all windows and reconcile any window already linked to a group.
-async function initializeSessionsAndLinks(): Promise<void> {
+// On startup/wake: ensure sessions exist for all current normal windows.
+async function initializeSessions(): Promise<void> {
   const windows = await browser.windows.getAll({ windowTypes: ["normal"] });
   for (const win of windows) {
     if (!win.id) continue;
     await ensureSession(win.id);
-
-    const mapping = await getWindowMappingByBrowserId(win.id);
-    if (mapping?.isLinked) {
-      await requestAutoUpdate(win.id, mapping.groupId, "startup");
-    }
   }
+}
+
+async function setBackgroundSyncOwnership(isOwner: boolean): Promise<void> {
+  await setTabberSyncOwnerActive(isOwner);
+  await setYjsMaterializerActive(isOwner);
+}
+
+function shouldApplyMaterializedCause(cause: unknown): boolean {
+  if (!cause || typeof cause !== "object") return false;
+  return (cause as { applyToLinkedWindows?: unknown }).applyToLinkedWindows === true;
 }
 
 // Register the "Open Dashboard" context menu entry on the extension action.
@@ -666,6 +847,23 @@ export default defineBackground(() => {
     console.warn("[Tabber] Failed to configure sync:", err);
   });
 
+  restoreBackgroundRuntimeState().catch((err) => {
+    console.warn("[Tabber] Failed to restore background runtime state:", err);
+  });
+
+  initializeSessions().catch((err) => {
+    console.warn("[Tabber] Failed to initialize sessions:", err);
+  });
+
+  startTabberSyncOwnerLease({
+    role: "background",
+    onOwnershipChange: async (isOwner) => {
+      await setBackgroundSyncOwnership(isOwner);
+    },
+  }).catch((err) => {
+    console.warn("[Tabber] Failed to start background sync ownership:", err);
+  });
+
   // Keep sync configuration fresh when the dashboard updates settings.
   browser.runtime.onMessage.addListener((message) => {
     const msg = message as unknown;
@@ -674,7 +872,6 @@ export default defineBackground(() => {
 
     if (type === "tabber:settings-updated") {
       return configureYjsSyncFromSettings()
-        .then(async () => scheduleAutoUpdateForAllLinked("settings-updated"))
         .catch((err) => {
           console.warn("[Tabber] Failed to reconfigure sync:", err);
         });
@@ -683,6 +880,9 @@ export default defineBackground(() => {
     if (type === "tabber:db-materialized") {
       const scope = (msg as { scope?: unknown }).scope;
       const workspaceId = (msg as { workspaceId?: unknown }).workspaceId;
+      const cause = (msg as { cause?: unknown }).cause;
+
+      if (!shouldApplyMaterializedCause(cause)) return;
 
       const promise =
         scope === "workspace" && typeof workspaceId === "string" && workspaceId
@@ -722,13 +922,10 @@ export default defineBackground(() => {
   // Ensure pinned tabs exist on startup
   ensurePinnedTabsInAllWindows();
 
-  // Track all current windows as sessions and pull group state into any linked windows
-  initializeSessionsAndLinks().catch((err) => {
-    console.warn("[Tabber] Failed to initialize sessions:", err);
-  });
-
   // Apply remote/Yjs updates onto any linked windows so the real tab strips converge with the DB model.
   subscribeDbInvalidated((msg) => {
+    if (!shouldApplyMaterializedCause(msg.cause)) return;
+
     if (msg.scope === "workspace" && msg.workspaceId) {
       scheduleAutoUpdateForWorkspace(msg.workspaceId, "db-invalidated-workspace").catch((err) => {
         console.warn("[Tabber] Failed to auto-update workspace windows:", err);
@@ -784,6 +981,7 @@ export default defineBackground(() => {
     const last = ensurePinnedLastActivatedEnsureMs.get(activeInfo.windowId);
     if (last !== undefined && now - last < ENSURE_PINNED_ACTIVATION_THROTTLE_MS) return;
     ensurePinnedLastActivatedEnsureMs.set(activeInfo.windowId, now);
+    persistBackgroundRuntimeStateSoon();
 
     await ensurePinnedTabInWindowWithRetry(activeInfo.windowId, { activate: false, focusWindow: false });
   });
@@ -825,18 +1023,22 @@ export default defineBackground(() => {
     }
 
     dashboardTabIdByWindowId.delete(windowId);
+    persistBackgroundRuntimeStateSoon();
     ensurePinnedInWindowQueue.delete(windowId);
     ensurePinnedLastActivatedEnsureMs.delete(windowId);
+    persistBackgroundRuntimeStateSoon();
     autoUpdateInWindowQueue.delete(windowId);
     autoUpdateActiveWindows.delete(windowId);
     reconcileSuppressUntilMs.delete(windowId);
     autoUpdateSuppressUntilMs.delete(windowId);
+    autoUpdateRetryState.delete(windowId);
     const retryTimer = autoUpdateRetryTimers.get(windowId);
     if (retryTimer) {
       clearTimeout(retryTimer);
       autoUpdateRetryTimers.delete(windowId);
     }
     clearReconcileState(windowId);
+    persistBackgroundRuntimeStateSoon();
     await clearEnsurePinnedRetry(windowId);
   });
 
@@ -845,6 +1047,7 @@ export default defineBackground(() => {
     if (!removeInfo.isWindowClosing) {
       if (dashboardTabIdByWindowId.get(removeInfo.windowId) === tabId) {
         dashboardTabIdByWindowId.delete(removeInfo.windowId);
+        persistBackgroundRuntimeStateSoon();
       }
 
       // We can't check the tab URL after removal, so verify by checking whether a dashboard tab still exists.
@@ -918,12 +1121,14 @@ export default defineBackground(() => {
         oldLinkedGroupId: mapping?.isLinked ? mapping.groupId : undefined,
         detachedAt: Date.now(),
       });
+      persistBackgroundRuntimeStateSoon();
 
       // Best-effort cleanup to avoid leaking entries.
       setTimeout(() => {
         const existing = detachedTabs.get(tabId);
         if (existing && Date.now() - existing.detachedAt > 10_000) {
           detachedTabs.delete(tabId);
+          persistBackgroundRuntimeStateSoon();
         }
       }, 10_000);
     } catch (err) {
@@ -943,6 +1148,7 @@ export default defineBackground(() => {
     const detachContext = detachedTabs.get(tabId);
     if (!detachContext) return;
     detachedTabs.delete(tabId);
+    persistBackgroundRuntimeStateSoon();
 
     // Only consider "tab dragged out into its own new window" (not moved into an existing window).
     if (!detachContext.oldLinkedGroupId) return;

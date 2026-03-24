@@ -1,7 +1,10 @@
+import type { TabberDocUpdateCause } from "./yjs";
+
 type DbInvalidatedMessage = {
   type: "tabber:db-invalidated";
   scope: "root" | "workspace";
   workspaceId?: string;
+  cause?: TabberDocUpdateCause;
   at: number;
 };
 
@@ -43,4 +46,3 @@ export function subscribeDbInvalidated(handler: (message: DbInvalidatedMessage) 
   ch.addEventListener("message", onMessage);
   return () => ch.removeEventListener("message", onMessage);
 }
-

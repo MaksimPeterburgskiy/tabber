@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, "..");
+const EXTENSION_DIR = path.join(ROOT_DIR, "apps/extension");
 const ENV_FILE = path.join(ROOT_DIR, ".worktree.env");
 const PAIR_PROFILE_A_DIR = path.join(ROOT_DIR, "apps/extension/.wxt/chrome-data/profile-a");
 const PAIR_PROFILE_B_DIR = path.join(ROOT_DIR, "apps/extension/.wxt/chrome-data/profile-b");
@@ -18,6 +19,7 @@ const PORT_STEP = 10;
 const MAX_SLOT = 999;
 const PNPM_VERSION = "10.26.2";
 let activeProcesses = [];
+let activePlaywrightContexts = [];
 let forwardedSignal = false;
 
 function main() {
@@ -42,8 +44,14 @@ function main() {
     case "run-pair":
       void runExtensionPair();
       break;
+    case "run-pair-pw":
+      void runExtensionPairWithPlaywright();
+      break;
     case "run-dev":
       runPnpmCommand(["turbo", "run", "dev", "--filter", "@tabber/server", "--filter", "@tabber/extension"]);
+      break;
+    case "run-dev-pw":
+      void runWorktreeDevWithPlaywright();
       break;
     case "help":
     default:
@@ -197,12 +205,178 @@ async function runExtensionPair() {
   }
 }
 
+async function runExtensionPairWithPlaywright() {
+  const info = ensureWorktreeEnv();
+  const env = {
+    ...loadEnvFile(ENV_FILE),
+    ...process.env,
+  };
+  const isWindows = process.platform === "win32";
+  const secondaryWxtPort = info.wxtPort + 1;
+  const secondaryWxtOrigin = `http://localhost:${secondaryWxtPort}`;
+
+  console.log(`Using ${info.worktreeName} on ${env.TABBER_SERVER_URL} and ${env.WXT_DEV_ORIGIN}.`);
+  console.log("Starting two Playwright Chromium sessions with isolated profiles for sync testing.");
+
+  resetPairProfileDir(PAIR_PROFILE_A_DIR);
+  resetPairProfileDir(PAIR_PROFILE_B_DIR);
+
+  activeProcesses = [];
+  activePlaywrightContexts = [];
+  forwardedSignal = false;
+  const cleanupSignals = registerSignalForwarding();
+  let failed = false;
+
+  const fail = (message, error) => {
+    if (failed) return;
+    failed = true;
+    console.error(message, error ?? "");
+    shutdownAuxiliaryProcesses();
+    void shutdownPlaywrightContexts();
+    shutdownActiveProcesses("SIGTERM");
+    setTimeout(() => process.exit(1), 100);
+  };
+
+  startExtensionDevSession(
+    {
+      ...env,
+      TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data/profile-a",
+      TABBER_WXT_DISABLE_BROWSER: "1",
+      TABBER_WXT_OUT_DIR: "./.output-pair-a",
+      WXT_DEV_PORT: String(info.wxtPort),
+    },
+    info.wxtPort,
+    isWindows,
+    "A",
+    cleanupSignals,
+    fail
+  );
+
+  try {
+    await waitForPort(String(info.wxtPort), 15000);
+    await waitForFile(path.join(getExtensionBuildDir({
+      TABBER_WXT_OUT_DIR: "./.output-pair-a",
+    }), "manifest.json"), 15000);
+    await launchPlaywrightBrowser({
+      buildDir: getExtensionBuildDir({
+        TABBER_WXT_OUT_DIR: "./.output-pair-a",
+      }),
+      label: "A",
+      profileDir: PAIR_PROFILE_A_DIR,
+    });
+    console.log("Opened Playwright Chromium profile A.");
+
+    startExtensionDevSession(
+      {
+        ...env,
+        TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data/profile-b",
+        TABBER_WXT_DISABLE_BROWSER: "1",
+        TABBER_WXT_OUT_DIR: "./.output-pair-b",
+        WXT_DEV_ORIGIN: secondaryWxtOrigin,
+        WXT_DEV_PORT: String(secondaryWxtPort),
+      },
+      secondaryWxtPort,
+      isWindows,
+      "B",
+      cleanupSignals,
+      fail
+    );
+
+    await waitForPort(String(secondaryWxtPort), 15000);
+    await waitForFile(path.join(getExtensionBuildDir({
+      TABBER_WXT_OUT_DIR: "./.output-pair-b",
+    }), "manifest.json"), 15000);
+    await launchPlaywrightBrowser({
+      buildDir: getExtensionBuildDir({
+        TABBER_WXT_OUT_DIR: "./.output-pair-b",
+      }),
+      label: "B",
+      profileDir: PAIR_PROFILE_B_DIR,
+    });
+    console.log("Opened Playwright Chromium sync pair.");
+  } catch (error) {
+    fail("Failed to start the Playwright Chromium sync pair.", error);
+  }
+}
+
+async function runWorktreeDevWithPlaywright() {
+  const info = ensureWorktreeEnv();
+  const env = {
+    ...loadEnvFile(ENV_FILE),
+    ...process.env,
+  };
+  const isWindows = process.platform === "win32";
+
+  console.log(`Using ${info.worktreeName} on ${env.TABBER_SERVER_URL} and ${env.WXT_DEV_ORIGIN}.`);
+  console.log("Starting server + WXT dev, then launching a Playwright-owned Chromium session.");
+
+  activeProcesses = [];
+  activePlaywrightContexts = [];
+  forwardedSignal = false;
+  const cleanupSignals = registerSignalForwarding();
+  let failed = false;
+
+  const fail = (message, error) => {
+    if (failed) return;
+    failed = true;
+    console.error(message, error ?? "");
+    shutdownAuxiliaryProcesses();
+    void shutdownPlaywrightContexts();
+    shutdownActiveProcesses("SIGTERM");
+    setTimeout(() => process.exit(1), 100);
+  };
+
+  startManagedProcess(
+    getPnpmCommand(),
+    ["dev"],
+    {
+      cwd: path.join(ROOT_DIR, "apps/server"),
+      detached: !isWindows,
+      env,
+      stdio: "inherit",
+    },
+    "server dev session",
+    cleanupSignals,
+    fail
+  );
+
+  startExtensionDevSession(
+    {
+      ...env,
+      TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data-playwright",
+      TABBER_WXT_DISABLE_BROWSER: "1",
+    },
+    info.wxtPort,
+    isWindows,
+    "extension",
+    cleanupSignals,
+    fail
+  );
+
+  try {
+    await waitForPort(String(info.wxtPort), 15000);
+    await waitForFile(path.join(getExtensionBuildDir(env), "manifest.json"), 15000);
+    await launchPlaywrightBrowser({
+      buildDir: getExtensionBuildDir(env),
+      label: info.worktreeName,
+      profileDir: getChromeProfileDir({
+        ...env,
+        TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data-playwright",
+      }),
+    });
+    console.log("Opened Playwright Chromium worktree browser.");
+  } catch (error) {
+    fail("Failed to start the Playwright Chromium worktree browser.", error);
+  }
+}
+
 function registerSignalForwarding() {
   const forward = (signal) => {
     if (activeProcesses.length === 0) return;
     if (forwardedSignal) return;
 
     forwardedSignal = true;
+    void shutdownPlaywrightContexts();
     shutdownActiveProcesses(signal);
   };
 
@@ -242,20 +416,30 @@ function shutdownAuxiliaryProcesses() {
   }
 }
 
-function startExtensionDevSession(env, port, isWindows, label, cleanupSignals, fail) {
-  const child = spawn(getPnpmCommand(), ["dev", "--", "--port", String(port)], {
-    cwd: path.join(ROOT_DIR, "apps/extension"),
-    detached: !isWindows,
-    env,
-    stdio: "inherit",
-  });
-  trackProcess(child, !isWindows);
+async function shutdownPlaywrightContexts() {
+  const contexts = [...activePlaywrightContexts];
+  activePlaywrightContexts = [];
+  await Promise.all(
+    contexts.map(async (context) => {
+      try {
+        await context.close();
+      } catch {
+        // Ignore shutdown races.
+      }
+    })
+  );
+}
+
+function startManagedProcess(command, args, options, label, cleanupSignals, fail) {
+  const child = spawn(command, args, options);
+  trackProcess(child, options.detached === true);
 
   child.on("exit", (code, signal) => {
     if (forwardedSignal) return;
 
     cleanupSignals();
-    shutdownAuxiliaryProcesses();
+    shutdownActiveProcesses("SIGTERM");
+    void shutdownPlaywrightContexts();
 
     if (signal) {
       process.kill(process.pid, signal);
@@ -263,7 +447,7 @@ function startExtensionDevSession(env, port, isWindows, label, cleanupSignals, f
     }
 
     if ((code ?? 0) !== 0) {
-      fail(`WXT session ${label} exited unexpectedly.`, code);
+      fail(`${label} exited unexpectedly.`, code);
       return;
     }
 
@@ -272,11 +456,28 @@ function startExtensionDevSession(env, port, isWindows, label, cleanupSignals, f
 
   child.on("error", (error) => {
     cleanupSignals();
-    shutdownAuxiliaryProcesses();
-    fail(`Failed to start WXT session ${label}.`, error);
+    shutdownActiveProcesses("SIGTERM");
+    void shutdownPlaywrightContexts();
+    fail(`Failed to start ${label}.`, error);
   });
 
   return child;
+}
+
+function startExtensionDevSession(env, port, isWindows, label, cleanupSignals, fail) {
+  return startManagedProcess(
+    getPnpmCommand(),
+    ["dev", "--", "--port", String(port)],
+    {
+      cwd: EXTENSION_DIR,
+      detached: !isWindows,
+      env,
+      stdio: "inherit",
+    },
+    `WXT session ${label}`,
+    cleanupSignals,
+    fail
+  );
 }
 
 function terminateProcess(record, signal) {
@@ -560,13 +761,58 @@ function resetPairProfileDir(profileDir) {
   fs.mkdirSync(profileDir, { recursive: true });
 }
 
+function resolveExtensionPath(value) {
+  if (path.isAbsolute(value)) return value;
+  return path.join(EXTENSION_DIR, value);
+}
+
+function getChromeProfileDir(env) {
+  return resolveExtensionPath(env.TABBER_CHROME_PROFILE_DIR ?? "./.wxt/chrome-data");
+}
+
+function getExtensionBuildDir(env) {
+  return path.join(resolveExtensionPath(env.TABBER_WXT_OUT_DIR ?? ".output"), "chrome-mv3-dev");
+}
+
+async function launchPlaywrightBrowser({ buildDir, label, profileDir }) {
+  const { chromium } = await import("playwright");
+  const context = await chromium.launchPersistentContext(profileDir, {
+    headless: false,
+    args: [
+      `--disable-extensions-except=${buildDir}`,
+      `--load-extension=${buildDir}`,
+    ],
+  });
+
+  activePlaywrightContexts.push(context);
+
+  if (context.pages().length === 0) {
+    const page = await context.newPage();
+    await page.goto("about:blank");
+  }
+
+  const serviceWorker =
+    context.serviceWorkers()[0] ??
+    (await context.waitForEvent("serviceworker", { timeout: 15000 }).catch(() => null));
+
+  if (!serviceWorker) {
+    console.warn(`[Tabber] Playwright profile ${label} did not expose an extension service worker yet.`);
+    return context;
+  }
+
+  const extensionId = new URL(serviceWorker.url()).host;
+  console.log(`[Tabber] Playwright profile ${label} dashboard URL: chrome-extension://${extensionId}/dashboard.html`);
+
+  return context;
+}
+
 function printHelp(invalidCommand) {
   if (invalidCommand) {
     console.error(`Unknown command: ${invalidCommand}`);
   }
 
   console.log(
-    "Usage: node scripts/worktree-env.mjs <init|env|doctor|run-server|run-extension|run-pair|run-dev>"
+    "Usage: node scripts/worktree-env.mjs <init|env|doctor|run-server|run-extension|run-pair|run-pair-pw|run-dev|run-dev-pw>"
   );
   console.log(`pnpm is expected via Corepack using packageManager pnpm@${PNPM_VERSION}.`);
 }

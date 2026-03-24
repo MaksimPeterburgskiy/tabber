@@ -49,9 +49,19 @@ icon = "run"
 command = "pnpm dev:pair"
 
 [[actions]]
+name = "Start Sync Pair (Playwright)"
+icon = "run"
+command = "pnpm dev:pair:pw"
+
+[[actions]]
 name = "Start Dev"
 icon = "run"
 command = "pnpm dev:worktree"
+
+[[actions]]
+name = "Start Dev (Playwright)"
+icon = "run"
+command = "pnpm dev:worktree:pw"
 
 [[actions]]
 name = "Typecheck"

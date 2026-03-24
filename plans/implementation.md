@@ -549,6 +549,20 @@ _A chronological record of implementation progress._
 
 ## Log entries
 
+### 2026-03-24 — Phase 4A lifecycle + sync hardening
+
+- Added a sync-owner lease for the extension so the pinned dashboard is the preferred Yjs sync/materializer owner while the background service worker acts as the fallback owner on wake/restart.
+- Hardened Yjs startup/reconnect behavior:
+  - extension now bootstraps docs from `/bootstrap` before reconnecting live websocket sync
+  - server bootstrap supports state-vector diff responses
+  - server flushes pending Yjs persistence before dropping the last in-memory connection
+- Added origin-aware materialization/apply flow:
+  - local window reconcile writes are tagged and no longer trigger self-feedback browser apply
+  - explicit local restore actions still propagate to linked windows
+  - only remote/explicit materializations schedule linked-window auto-apply
+- Persisted critical background-worker coordination state in `storage.session` so wake/restart restores suppression windows, retry state, dashboard-tab cache, detach context, and pending reconcile/auto-update retries.
+- Verified with `pnpm typecheck`.
+
 ### 2025-12-29 — Initial commit (Phase 0 scaffolding)
 
 - Monorepo created with `apps/extension`, `apps/server`, `packages/shared`.

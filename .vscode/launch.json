@@ -1,0 +1,41 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Tabber: Launch Sync Pair",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "pnpm dev:pair",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "Tabber: Debug Server",
+      "type": "node",
+      "request": "launch",
+      "cwd": "${workspaceFolder}/apps/server",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "--import",
+        "tsx"
+      ],
+      "program": "${workspaceFolder}/apps/server/src/index.ts",
+      "envFile": "${workspaceFolder}/.worktree.env",
+      "env": {
+        "HOST": "0.0.0.0"
+      },
+      "console": "integratedTerminal",
+      "skipFiles": [
+        "<node_internals>/**"
+      ]
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Tabber: Server + Sync Pair",
+      "configurations": [
+        "Tabber: Debug Server",
+        "Tabber: Launch Sync Pair"
+      ]
+    }
+  ]
+}

@@ -44,6 +44,11 @@ icon = "run"
 command = "pnpm dev:extension"
 
 [[actions]]
+name = "Start Sync Pair"
+icon = "run"
+command = "pnpm dev:pair"
+
+[[actions]]
 name = "Start Dev"
 icon = "run"
 command = "pnpm dev:worktree"

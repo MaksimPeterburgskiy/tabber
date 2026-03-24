@@ -4,7 +4,10 @@ node_modules/
 # Build outputs
 dist/
 .output/
+.output-pair-a/
+.output-pair-b/
 .wxt/
+apps/server/data/
 
 # Environment files
 .env
@@ -17,6 +20,7 @@ dist/
 .vscode/*
 !.vscode/settings.json
 !.vscode/tasks.json
+!.vscode/launch.json
 *.swp
 *.swo
 

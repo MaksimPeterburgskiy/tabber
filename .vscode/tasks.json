@@ -35,7 +35,20 @@
       "options": {
         "cwd": "${workspaceFolder}"
       },
-      "problemMatcher": []
+      "isBackground": true,
+      "problemMatcher": [
+        {
+          "owner": "custom",
+          "pattern": {
+            "regexp": "^$"
+          },
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": ".*",
+            "endsPattern": "Server listening at http://127\\.0\\.0\\.1:"
+          }
+        }
+      ]
     },
     {
       "label": "Dev: Extension",
@@ -44,7 +57,42 @@
       "options": {
         "cwd": "${workspaceFolder}"
       },
-      "problemMatcher": []
+      "isBackground": true,
+      "problemMatcher": [
+        {
+          "owner": "custom",
+          "pattern": {
+            "regexp": "^$"
+          },
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": ".*",
+            "endsPattern": "Started dev server @ http://localhost:"
+          }
+        }
+      ]
+    },
+    {
+      "label": "Dev: Pair",
+      "type": "shell",
+      "command": "pnpm dev:pair",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "problemMatcher": [
+        {
+          "owner": "custom",
+          "pattern": {
+            "regexp": "^$"
+          },
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": ".*",
+            "endsPattern": "Opened Chrome sync pair through WXT\\."
+          }
+        }
+      ]
     },
     {
       "label": "Dev: Both",
@@ -53,7 +101,20 @@
       "options": {
         "cwd": "${workspaceFolder}"
       },
-      "problemMatcher": []
+      "isBackground": true,
+      "problemMatcher": [
+        {
+          "owner": "custom",
+          "pattern": {
+            "regexp": "^$"
+          },
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": ".*",
+            "endsPattern": "Started dev server @ http://localhost:"
+          }
+        }
+      ]
     },
     {
       "label": "Typecheck",

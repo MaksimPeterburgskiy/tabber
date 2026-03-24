@@ -108,11 +108,16 @@ const APP_SETTINGS_META_KEY = "appSettings";
 
 const DEFAULT_HISTORY_RETENTION_DAYS = 30;
 const DEFAULT_SNAPSHOT_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
+const DEV_DEFAULT_SELF_HOST_MODE = import.meta.env.VITE_TABBER_DEFAULT_SELF_HOST_MODE === "1";
+const DEV_DEFAULT_SELF_HOST_SERVER_URL = normalizeBaseUrl(
+  import.meta.env.VITE_TABBER_DEFAULT_SELF_HOST_SERVER_URL ?? "http://localhost:3000"
+);
+const DEV_DEFAULT_SELF_HOST_AUTH_TOKEN = import.meta.env.VITE_TABBER_DEFAULT_SELF_HOST_AUTH_TOKEN ?? "";
 
 const DEFAULT_SETTINGS: AppSettings = {
-  selfHostMode: false,
-  selfHostServerUrl: "http://localhost:3000",
-  selfHostAuthToken: "",
+  selfHostMode: DEV_DEFAULT_SELF_HOST_MODE,
+  selfHostServerUrl: DEV_DEFAULT_SELF_HOST_SERVER_URL,
+  selfHostAuthToken: DEV_DEFAULT_SELF_HOST_AUTH_TOKEN,
   historyRetentionDays: DEFAULT_HISTORY_RETENTION_DAYS,
   snapshotsEnabled: true,
   snapshotIntervalMs: DEFAULT_SNAPSHOT_INTERVAL_MS,

@@ -669,6 +669,11 @@ function scheduleAutoUpdateRetry(windowId: number, groupId: string, reason: stri
   scheduleAutoUpdateRetryTimer(windowId, state);
 }
 
+function clearAutoUpdateRetryState(windowId: number): void {
+  if (!autoUpdateRetryState.delete(windowId)) return;
+  persistBackgroundRuntimeStateSoon();
+}
+
 // Debounce reconcile runs for a window so bursts of tab events coalesce into a single sync.
 function scheduleReconcile(windowId: number, reason: string): void {
   const reconcileSuppressed = isReconcileSuppressedForWindow(windowId);
@@ -711,11 +716,13 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
 
       const group = await getTabGroup(groupId);
       if (!group) throw new Error(`Tab group not found: ${groupId}`);
-      if (!group.autoUpdate) return;
+      if (!group.autoUpdate) {
+        clearAutoUpdateRetryState(windowId);
+        return;
+      }
 
       cancelReconcile(windowId);
-      autoUpdateRetryState.delete(windowId);
-      persistBackgroundRuntimeStateSoon();
+      clearAutoUpdateRetryState(windowId);
 
       console.debug(`[Tabber] Auto-updating window ${windowId} (${reason}) <- group ${groupId}`);
       autoUpdateActiveWindows.add(windowId);
@@ -733,8 +740,7 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
       const message = String(err);
       if (message.includes("Tab group not found:")) {
         console.warn(`[Tabber] Unlinking window ${windowId} after auto-update failure:`, message);
-        autoUpdateRetryState.delete(windowId);
-        persistBackgroundRuntimeStateSoon();
+        clearAutoUpdateRetryState(windowId);
         await unlinkWindowByBrowserId(windowId).catch(() => undefined);
         return;
       }
@@ -850,12 +856,28 @@ export default defineBackground(() => {
   console.log("[Tabber] Background service worker started");
 
   void (async () => {
-    const sessionInitPromise = initializeSessions();
-    await Promise.all([
-      configureYjsSyncFromSettings(),
-      restoreBackgroundRuntimeState(),
-      sessionInitPromise,
-    ]);
+    const bootstrapSteps = [
+      {
+        label: "configure sync from settings",
+        promise: configureYjsSyncFromSettings(),
+      },
+      {
+        label: "restore background runtime state",
+        promise: restoreBackgroundRuntimeState(),
+      },
+      {
+        label: "initialize background sessions",
+        promise: initializeSessions(),
+      },
+    ] as const;
+
+    const results = await Promise.allSettled(bootstrapSteps.map((step) => step.promise));
+    for (let i = 0; i < results.length; i += 1) {
+      const result = results[i];
+      if (result.status === "fulfilled") continue;
+      console.warn(`[Tabber] Failed to ${bootstrapSteps[i].label}:`, result.reason);
+    }
+
     await startTabberSyncOwnerLease({
       role: "background",
       onOwnershipChange: async (isOwner) => {

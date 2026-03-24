@@ -1,4 +1,5 @@
 import {
+    IconAlertTriangle,
     IconChevronRight,
     IconDeviceFloppy,
     IconExternalLink,
@@ -27,7 +28,7 @@ import {
     deleteTabGroup,
     deleteWorkspace,
     getNextTabGroupName,
-    linkWindowToTabGroup,
+    applyTabGroupToWindow,
     openTabGroup,
     openWorkspace,
     restoreTabGroupFromSnapshot,
@@ -56,6 +57,11 @@ interface CurrentTab {
   url: string;
   favIconUrl?: string;
   pinned: boolean;
+}
+
+interface PendingLinkConfirmation {
+  group: TabGroupRecord;
+  existingTabCount: number;
 }
 
 // Error Boundary to catch React render errors
@@ -116,6 +122,8 @@ function AppContent() {
   const [currentWindowId, setCurrentWindowId] = useState<number | null>(null);
   const [isCreatingWorkspace, setIsCreatingWorkspace] = useState(false);
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
+  const [pendingLinkConfirmation, setPendingLinkConfirmation] = useState<PendingLinkConfirmation | null>(null);
+  const [linkingGroupId, setLinkingGroupId] = useState<string | null>(null);
 
   const settings = useAppSettings();
   const workspaces = useWorkspaces();
@@ -157,32 +165,67 @@ function AppContent() {
     setSaveSessionWorkspaceId(null);
   }, [showSaveSession, saveSessionWorkspaceId, workspaces, saveSessionWorkspace]);
 
+  async function getSyncableTabsForWindow(windowId: number): Promise<CurrentTab[]> {
+    const tabs = await browser.tabs.query({ windowId });
+    return tabs
+      .filter((tab) => tab.id !== undefined && tab.url)
+      .filter((tab) => {
+        const url = tab.url || "";
+        return (
+          !url.startsWith("chrome://") &&
+          !url.startsWith("chrome-extension://") &&
+          !url.startsWith("about:") &&
+          !url.startsWith("moz-extension://")
+        );
+      })
+      .map((tab) => ({
+        id: tab.id!,
+        title: tab.title || "Untitled",
+        url: tab.url || "",
+        favIconUrl: tab.favIconUrl,
+        pinned: tab.pinned || false,
+      }));
+  }
+
   async function loadCurrentTabs() {
     const currentWindow = await browser.windows.getCurrent();
-    if (currentWindow.id) {
-      setCurrentWindowId(currentWindow.id);
-      const tabs = await browser.tabs.query({ windowId: currentWindow.id });
-      setCurrentTabs(
-        tabs
-          .filter((tab) => tab.id !== undefined && tab.url)
-          .filter((tab) => {
-            const url = tab.url || "";
-            return (
-              !url.startsWith("chrome://") &&
-              !url.startsWith("chrome-extension://") &&
-              !url.startsWith("about:") &&
-              !url.startsWith("moz-extension://")
-            );
-          })
-          .map((tab) => ({
-            id: tab.id!,
-            title: tab.title || "Untitled",
-            url: tab.url || "",
-            favIconUrl: tab.favIconUrl,
-            pinned: tab.pinned || false,
-          }))
-      );
+    if (!currentWindow.id) return;
+
+    setCurrentWindowId(currentWindow.id);
+    setCurrentTabs(await getSyncableTabsForWindow(currentWindow.id));
+  }
+
+  async function confirmAndLinkGroup(group: TabGroupRecord) {
+    if (!currentWindowId) return;
+
+    setLinkingGroupId(group.id);
+    try {
+      await applyTabGroupToWindow(currentWindowId, group.id, { link: true });
+      await loadCurrentTabs();
+      setPendingLinkConfirmation(null);
+    } catch (err) {
+      console.error("Failed to link tab group into current window:", err);
+      alert("Failed to link this tab group into the current window. Please try again.");
+    } finally {
+      setLinkingGroupId(null);
     }
+  }
+
+  async function handleLinkGroup(group: TabGroupRecord) {
+    if (!currentWindowId) return;
+
+    const syncableTabs = await getSyncableTabsForWindow(currentWindowId);
+    setCurrentTabs(syncableTabs);
+
+    if (syncableTabs.length > 0) {
+      setPendingLinkConfirmation({
+        group,
+        existingTabCount: syncableTabs.length,
+      });
+      return;
+    }
+
+    await confirmAndLinkGroup(group);
   }
 
   async function handleCreateWorkspace() {
@@ -350,6 +393,7 @@ function AppContent() {
             groups={selectedGroups}
             currentWindowId={currentWindowId}
             linkedGroupId={isLinked ? windowMapping?.groupId : undefined}
+            linkingGroupId={linkingGroupId}
             onOpenWorkspace={async () => {
               try {
                 await openWorkspace(selectedWorkspace.id, {
@@ -385,10 +429,7 @@ function AppContent() {
                 await deleteTabGroup(group.id);
               }
             }}
-            onLinkGroup={async (group) => {
-              if (!currentWindowId) return;
-              await linkWindowToTabGroup(currentWindowId, group.id);
-            }}
+            onLinkGroup={handleLinkGroup}
           />
         ) : (
           <div className="flex flex-col items-center justify-center h-full text-center p-8">
@@ -400,6 +441,16 @@ function AppContent() {
           </div>
         )}
       </main>
+
+      <ConfirmLinkModal
+        pending={pendingLinkConfirmation}
+        isLinking={pendingLinkConfirmation?.group.id === linkingGroupId}
+        onCancel={() => {
+          if (linkingGroupId) return;
+          setPendingLinkConfirmation(null);
+        }}
+        onConfirm={(group) => void confirmAndLinkGroup(group)}
+      />
     </div>
   );
 }
@@ -424,6 +475,69 @@ function SessionStatusBadge(props: { isLinked: boolean; linkedGroupName: string 
     <div className="flex items-center gap-1.5 mt-2">
       <div className="size-2 rounded-full bg-amber-500" />
       <p className="text-xs text-muted-foreground">Unlinked</p>
+    </div>
+  );
+}
+
+function ConfirmLinkModal(props: {
+  pending: PendingLinkConfirmation | null;
+  isLinking: boolean;
+  onCancel: () => void;
+  onConfirm: (group: TabGroupRecord) => void;
+}) {
+  const { pending, isLinking, onCancel, onConfirm } = props;
+
+  useEffect(() => {
+    if (!pending) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !isLinking) {
+        onCancel();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isLinking, onCancel, pending]);
+
+  if (!pending) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150"
+      onClick={() => {
+        if (!isLinking) onCancel();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="link-group-modal-title"
+        className="w-full max-w-sm rounded-xl border border-border bg-card shadow-xl animate-in zoom-in-95 fade-in duration-150"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <IconAlertTriangle className="size-5 text-amber-400 flex-shrink-0" />
+            <h2 id="link-group-modal-title" className="text-base font-semibold text-foreground">
+              Replace current tabs?
+            </h2>
+          </div>
+          <p className="text-sm leading-relaxed text-muted-foreground">
+            Linking <span className="font-medium text-foreground">{pending.group.name}</span> will
+            replace {pending.existingTabCount === 1 ? "the current tab" : `all ${pending.existingTabCount} tabs`} in
+            this window with the saved group. Tabber pages stay open.
+          </p>
+        </div>
+        <div className="flex justify-end gap-2 border-t border-border px-5 py-3">
+          <Button variant="ghost" size="sm" onClick={onCancel} disabled={isLinking}>
+            Cancel
+          </Button>
+          <Button variant="destructive" size="sm" onClick={() => onConfirm(pending.group)} disabled={isLinking}>
+            {isLinking ? "Linking\u2026" : "Replace & Link"}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -492,6 +606,7 @@ interface WorkspaceDetailPanelProps {
   groups: TabGroupRecord[] | undefined;
   currentWindowId: number | null;
   linkedGroupId: string | undefined;
+  linkingGroupId: string | null;
   onOpenWorkspace: () => void;
   onCreateGroup: () => void;
   onSaveSession: () => void;
@@ -505,6 +620,7 @@ function WorkspaceDetailPanel({
   groups,
   currentWindowId,
   linkedGroupId,
+  linkingGroupId,
   onOpenWorkspace,
   onCreateGroup,
   onSaveSession,
@@ -646,6 +762,7 @@ function WorkspaceDetailPanel({
                   isLinkedToCurrentWindow={linkedGroupId === group.id}
                   currentWindowId={currentWindowId}
                   isCurrentWindowLinked={!!linkedGroupId}
+                  isLinking={linkingGroupId === group.id}
                   onOpen={() => onOpenGroup(group)}
                   onDelete={() => onDeleteGroup(group)}
                   onLink={() => onLinkGroup(group)}
@@ -713,6 +830,7 @@ interface TabGroupCardProps {
   isLinkedToCurrentWindow: boolean;
   currentWindowId: number | null;
   isCurrentWindowLinked: boolean;
+  isLinking: boolean;
   onOpen: () => void;
   onDelete: () => void;
   onLink: () => void;
@@ -723,6 +841,7 @@ function TabGroupCard({
   isLinkedToCurrentWindow,
   currentWindowId,
   isCurrentWindowLinked,
+  isLinking,
   onOpen,
   onDelete,
   onLink,
@@ -794,11 +913,19 @@ function TabGroupCard({
                 await unlinkWindowByBrowserId(currentWindowId);
               }}
               title="Unlink current window"
+              aria-label="Unlink current window"
             >
               <IconLinkOff className="size-4" />
             </Button>
           ) : canLinkCurrentWindow ? (
-            <Button variant="outline" size="icon-sm" onClick={onLink} title="Link current window to this group">
+            <Button
+              variant="outline"
+              size="icon-sm"
+              onClick={onLink}
+              disabled={isLinking}
+              title="Link and open this tab group in the current window"
+              aria-label="Link and open this tab group in the current window"
+            >
               <IconLink className="size-4" />
             </Button>
           ) : null}

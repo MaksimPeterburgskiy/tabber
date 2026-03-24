@@ -16,6 +16,7 @@ import * as Y from "yjs";
 import Dexie, { type EntityTable } from "dexie";
 import { getRootDocHandle, getWorkspaceDocHandle } from "./yjs";
 import { broadcastDbInvalidated } from "./dbBroadcast";
+import { syncWindowFromTabGroup } from "./windowAutoUpdate";
 
 type DbMaterializedMessage = {
   type: "tabber:db-materialized";
@@ -1450,6 +1451,40 @@ export async function openWorkspace(
   }
 
   return results;
+}
+
+export async function applyTabGroupToWindow(
+  browserWindowId: number,
+  groupId: string,
+  options: { link?: boolean } = {}
+): Promise<void> {
+  const group = await getTabGroup(groupId);
+  if (!group) throw new Error(`Tab group not found: ${groupId}`);
+
+  const tabEntries = await getTabEntriesForGroup(groupId);
+  if (tabEntries.length === 0) {
+    throw new Error("Tab group has no tabs");
+  }
+
+  if (options.link) {
+    const existingForGroup = await getWindowMapping(groupId);
+    if (existingForGroup && existingForGroup.browserWindowId !== browserWindowId) {
+      throw new Error("Tab group is already linked to another window");
+    }
+
+    const existingForWindow = await db.windowMappings.where("browserWindowId").equals(browserWindowId).toArray();
+    const isLinkedToDifferentGroup = existingForWindow.some((mapping) => mapping.groupId !== groupId);
+    if (isLinkedToDifferentGroup) {
+      await unlinkWindowByBrowserId(browserWindowId);
+    }
+  }
+
+  await syncWindowFromTabGroup(browserWindowId, groupId);
+
+  if (options.link) {
+    await setWindowMapping(groupId, browserWindowId, true);
+    await setSessionLinkedGroup(browserWindowId, groupId);
+  }
 }
 
 // ============================================

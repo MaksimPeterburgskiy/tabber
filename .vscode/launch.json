@@ -9,6 +9,20 @@
       "cwd": "${workspaceFolder}"
     },
     {
+      "name": "Tabber: Launch Sync Pair (Playwright)",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "pnpm dev:pair:pw",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "Tabber: Launch Dev (Playwright)",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "pnpm dev:worktree:pw",
+      "cwd": "${workspaceFolder}"
+    },
+    {
       "name": "Tabber: Debug Server",
       "type": "node",
       "request": "launch",
@@ -35,6 +49,13 @@
       "configurations": [
         "Tabber: Debug Server",
         "Tabber: Launch Sync Pair"
+      ]
+    },
+    {
+      "name": "Tabber: Server + Sync Pair (Playwright)",
+      "configurations": [
+        "Tabber: Debug Server",
+        "Tabber: Launch Sync Pair (Playwright)"
       ]
     }
   ]

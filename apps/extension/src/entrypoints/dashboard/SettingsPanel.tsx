@@ -57,7 +57,7 @@ export function SettingsPanel(props: { onBack: () => void }) {
     try {
       await updateAppSettings(draft);
       const serverUrl = draft.selfHostMode ? tabberWsSyncBaseUrlFromServerBaseUrl(draft.selfHostServerUrl) : "";
-      setTabberSyncConfig({
+      await setTabberSyncConfig({
         enabled: draft.selfHostMode && !!serverUrl,
         serverUrl,
         token: draft.selfHostAuthToken,
@@ -77,7 +77,7 @@ export function SettingsPanel(props: { onBack: () => void }) {
     setServerTest({ status: "idle" });
     try {
       await resetAppSettings();
-      setTabberSyncConfig({ enabled: false, serverUrl: "", token: "" });
+      await setTabberSyncConfig({ enabled: false, serverUrl: "", token: "" });
       try {
         await browser.runtime.sendMessage({ type: "tabber:settings-updated" });
       } catch {

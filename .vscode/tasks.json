@@ -95,6 +95,28 @@
       ]
     },
     {
+      "label": "Dev: Pair (Playwright)",
+      "type": "shell",
+      "command": "pnpm dev:pair:pw",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "problemMatcher": [
+        {
+          "owner": "custom",
+          "pattern": {
+            "regexp": "^$"
+          },
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": ".*",
+            "endsPattern": "Opened Playwright Chromium sync pair\\."
+          }
+        }
+      ]
+    },
+    {
       "label": "Dev: Both",
       "type": "shell",
       "command": "pnpm dev:worktree",
@@ -112,6 +134,28 @@
             "activeOnStart": true,
             "beginsPattern": ".*",
             "endsPattern": "Started dev server @ http://localhost:"
+          }
+        }
+      ]
+    },
+    {
+      "label": "Dev: Both (Playwright)",
+      "type": "shell",
+      "command": "pnpm dev:worktree:pw",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "problemMatcher": [
+        {
+          "owner": "custom",
+          "pattern": {
+            "regexp": "^$"
+          },
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": ".*",
+            "endsPattern": "Opened Playwright Chromium worktree browser\\."
           }
         }
       ]

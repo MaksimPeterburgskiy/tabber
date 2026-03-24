@@ -45,6 +45,16 @@ async function writePersistedState(docName: string, state: Uint8Array): Promise<
 
 const persistTimers = new Map<string, NodeJS.Timeout>();
 
+async function flushPersistNow(doc: WSSharedDoc): Promise<void> {
+  const pending = persistTimers.get(doc.name);
+  if (pending) {
+    clearTimeout(pending);
+    persistTimers.delete(doc.name);
+  }
+
+  await writePersistedState(doc.name, Y.encodeStateAsUpdate(doc));
+}
+
 function schedulePersist(doc: WSSharedDoc): void {
   if (persistTimers.has(doc.name)) return;
 
@@ -80,11 +90,9 @@ function closeConn(doc: WSSharedDoc, conn: any): void {
 
   if (doc.conns.size === 0) {
     docs.delete(doc.name);
-    const t = persistTimers.get(doc.name);
-    if (t) {
-      clearTimeout(t);
-      persistTimers.delete(doc.name);
-    }
+    void flushPersistNow(doc).catch((err) => {
+      console.error("[Tabber] Failed to flush Yjs doc on disconnect:", doc.name, err);
+    });
   }
 
   try {
@@ -268,4 +276,3 @@ export function getYjsHealthStats(): { activeDocuments: number; connections: num
   for (const doc of docs.values()) connections += doc.conns.size;
   return { activeDocuments, connections };
 }
-

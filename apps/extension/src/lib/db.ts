@@ -349,6 +349,7 @@ function createLocalRootMutationCause(reason: string): TabberDocUpdateCause {
 
 let yjsStorageReadyPromise: Promise<void> | null = null;
 let materializerActive = false;
+let materializerActivationId = 0;
 let rootMaterializeTimer: number | undefined;
 let materializerSettleTimer: number | undefined;
 let pendingRootCause: TabberDocUpdateCause | null = null;
@@ -750,10 +751,13 @@ async function ensureWorkspaceListenersMatchRoot(): Promise<void> {
 async function startYjsMaterializer(): Promise<void> {
   if (materializerActive) return;
   materializerActive = true;
+  const activationId = ++materializerActivationId;
 
   await ensureYjsStorageReady();
+  if (!materializerActive || activationId !== materializerActivationId) return;
 
   const root = await getRootDocHandle();
+  if (!materializerActive || activationId !== materializerActivationId) return;
   const onRootUpdate = (_update: Uint8Array, origin: unknown) => {
     scheduleMaterializeRoot(classifyTabberDocUpdateOrigin(origin));
     void ensureWorkspaceListenersMatchRoot().catch((err) =>
@@ -764,6 +768,11 @@ async function startYjsMaterializer(): Promise<void> {
   rootListenerCleanup = () => root.doc.off("update", onRootUpdate);
 
   await ensureWorkspaceListenersMatchRoot();
+  if (!materializerActive || activationId !== materializerActivationId) {
+    rootListenerCleanup?.();
+    rootListenerCleanup = null;
+    return;
+  }
   scheduleMaterializeRoot({
     source: "remote",
     applyToLinkedWindows: true,
@@ -787,6 +796,7 @@ async function startYjsMaterializer(): Promise<void> {
 
 function stopYjsMaterializer(): void {
   materializerActive = false;
+  materializerActivationId += 1;
   if (rootListenerCleanup) {
     rootListenerCleanup();
     rootListenerCleanup = null;

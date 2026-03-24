@@ -20,6 +20,7 @@ const SYNC_OWNER_LEASE_KEY = "tabber:sync-owner-lease";
 const LEASE_TTL_MS = 15_000;
 const LEASE_RENEW_MS = 5_000;
 const LEASE_CHECK_MS = 4_000;
+const SAME_ROLE_STALE_MS = LEASE_RENEW_MS * 2;
 
 type StorageAreaLike = Pick<Browser.storage.StorageArea, "get" | "set" | "remove">;
 
@@ -45,6 +46,16 @@ function rolePriority(role: TabberSyncOwnerRole): number {
 function isLeaseExpired(lease: SyncOwnerLease | null | undefined, now = Date.now()): boolean {
   if (!lease) return true;
   return lease.expiresAt <= now;
+}
+
+function isSameRoleLeaseStale(
+  lease: SyncOwnerLease | null | undefined,
+  role: TabberSyncOwnerRole,
+  now = Date.now()
+): boolean {
+  if (!lease) return false;
+  if (lease.role !== role) return false;
+  return now - lease.updatedAt >= SAME_ROLE_STALE_MS;
 }
 
 function parseLease(raw: unknown): SyncOwnerLease | null {
@@ -126,12 +137,14 @@ export async function startTabberSyncOwnerLease(
     if (stopped) return;
 
     const current = await readLease(storageArea);
-    const currentExpired = isLeaseExpired(current);
+    const now = Date.now();
+    const currentExpired = isLeaseExpired(current, now);
     const currentIsSelf = current?.ownerId === ownerId;
+    const currentSameRoleStale = isSameRoleLeaseStale(current, params.role, now);
     const canPreempt =
       current &&
       !currentExpired &&
-      rolePriority(params.role) > rolePriority(current.role);
+      (rolePriority(params.role) > rolePriority(current.role) || currentSameRoleStale);
 
     if (currentIsSelf || currentExpired || canPreempt) {
       await writeLease(storageArea, ownerId, params.role);

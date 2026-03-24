@@ -344,37 +344,134 @@ Provide:
 
 ### Phase 4 — Realtime robustness + performance hardening (2–4 weeks)
 
-- MV3 lifecycle hardening
-  - Durable queues + wake/start bootstrap + heartbeat (assume the service worker can sleep at any time)
-  - Persist critical in-memory SW state (e.g. pinned-tab/window linkage, suppression maps) in `chrome.storage.session` (or Dexie) and restore on startup
-  - Prefer the pinned dashboard page as the long-lived sync/materializer owner (avoid keepalive hacks in the SW)
-- Loop prevention + reconciliation guard
-- Live sync safety and predictability for mirror mode
-  - make remote changes apply immediately without creating feedback loops
-  - ensure restore points and history make aggressive sync behavior recoverable
-- Rate limiting / tab storm protection (batch creates, “open N tabs gradually”, “open discarded”)
-- High-impact perf fixes (client)
-  - Batch Yjs writes in `syncTabGroupFromWindow()` (one `wsDoc.transact()` per reconcile; update only changed tab entries/order; avoid “touching” `updatedAt` unless the tab actually changed).
-  - Stop full-workspace rematerialization on every Yjs update: make `materializeWorkspaceOnce()` incremental (or, as an intermediate step, coalesce more aggressively so you do at most one materialize run per workspace “tick”).
-  - Avoid applying local changes back onto the same window: tag local reconcile writes with Yjs `transactionOrigin` and only schedule `syncWindowFromTabGroup()` for remote-origin updates.
-  - Deduplicate background “apply” triggers so a single logical change doesn’t cause multiple `syncWindowFromTabGroup()` passes (e.g. “db-materialized” event + BroadcastChannel invalidations).
-  - Optimize reconcile/apply matching: avoid O(n²) URL matching in both directions (build a URL → tab list map once), and avoid full `tabs.query()` scans when possible (use query filters for dashboard tabs if supported).
-  - Batch browser tab operations where possible (moves/creates) to reduce API churn during large applies.
-  - Dexie hot paths: replace full scans (`Table.filter`) and `.sortBy("position")` patterns in hot code with proper indexes (e.g. compound `[workspaceId+position]` / `[groupId+position]`), and move history retention pruning off the critical write path.
-  - Avoid N+1 UI queries (workspace/group stats): cache counts during materialization or compute via batched/indexed queries.
-  - UI invalidation: scope invalidations (workspace/entity) so unrelated hooks don’t re-run on every change.
-- High-impact perf fixes (server)
-  - Persistence correctness: don’t cancel a pending persist on last disconnect unless you flush first.
-  - Reduce write amplification as docs grow: prefer storing incremental updates + periodic checkpoints over repeatedly snapshotting full doc state; compress large payloads.
-  - Bootstrap efficiency: use Yjs state vectors to send only missing updates when a client already has most of the doc.
-- Next-level scaling (can defer if v1 is already “fast enough”)
-  - Reduce WebSocket connection count: connect only to active workspaces (selected workspace + workspaces with linked windows), keep others local-only until needed.
-  - Lazy-load/unload workspace docs (and their WebSocket providers) so inactive workspaces don’t consume memory/connections; add a doc “compaction/checkpoint” strategy if long-lived docs grow too large.
-  - Ensure only one “materializer + yjs sync owner” runs (leader election / lock across background + dashboard contexts), or split read-only DB helpers from sync/materialization side effects.
-  - Consider WebSocket multiplexing if “one socket per workspace doc” becomes a bottleneck.
-  - Make reconcile incremental (event-driven) with periodic full resync (instead of “every tab event → tabs.query() → rewrite many Yjs entries”).
+This phase should prioritize **correctness and MV3 reliability first**, then the **highest-leverage performance fixes**, and only then optional scaling work. The goal is not “optimize everything”; it is to make live mirror-mode sync predictable under real use.
 
-**Exit criteria:** heavy use (hundreds of tabs) doesn’t spiral; no infinite loops; acceptable latency; performance work scales with “changes” not “total tabs”.
+#### Phase 4A — Correctness + MV3 lifecycle hardening (must-do)
+
+- Service-worker lifecycle hardening
+  - Assume the MV3 service worker can sleep or restart at any time.
+  - Persist critical transient SW coordination state in `chrome.storage.session` (or Dexie where more appropriate), then restore it on startup:
+    - pinned dashboard tab cache / window linkage helpers
+    - reconcile/apply suppression state
+    - retry/backoff state
+    - short-lived detach/attach context when needed
+  - Add an explicit wake/start bootstrap path on the client:
+    - on extension startup / SW wake, fetch server state for the root doc and relevant workspace docs before resuming normal live sync
+    - prefer Yjs state-vector / diff-based bootstrap when the client already has local state
+  - Keep WebSocket reconnect cheap and idempotent; do not rely on the SW staying alive.
+  - Prefer the pinned dashboard page as the long-lived sync/materializer owner when present; avoid “keepalive hack” patterns in the SW.
+- Single sync/materializer owner
+  - Ensure only one context is responsible for sync/materialization side effects at a time.
+  - Recommended default: the pinned dashboard page owns sync/materialization when present; the background SW is the fallback owner when no dashboard is alive.
+  - Implement a small owner/lease mechanism rather than allowing both dashboard and background contexts to act as full owners simultaneously.
+- Loop prevention + reconciliation guard
+  - Tag local reconcile writes with Yjs `transactionOrigin`.
+  - Continue materializing all Yjs updates into Dexie so UI state remains correct.
+  - Use origin metadata to prevent self-feedback:
+    - do not schedule `syncWindowFromTabGroup()` back onto the same window for local-origin writes
+    - only trigger browser “apply” work for remote-origin updates (or for explicit local restore/open actions)
+  - Keep short-lived browser reconcile/apply guards for tab/window mutations triggered by the sync engine.
+- Live sync safety for mirror mode
+  - Remote changes should still apply automatically and quickly to linked windows.
+  - Restore points and history must remain available as the safety net for aggressive mirror-mode behavior.
+  - Fix any silent data-loss cases before chasing deeper performance work.
+- Server correctness
+  - Persistence correctness: do not cancel a pending persist on last disconnect unless you flush first.
+  - Keep heartbeat / liveness behavior simple and robust; it is support work, not the main reliability strategy.
+
+#### Phase 4B — Instrumentation + stress testing (should-do before broader optimization)
+
+- Testing/tools stack for this phase
+  - Environment/bootstrap:
+    - `pnpm worktree:init` to create the worktree-local ports/token/env
+    - `pnpm worktree:doctor` to verify the current server URL, extension origin, and sync token before runs
+  - Manual multi-profile sync testing:
+    - `pnpm dev:pair` as the default local “two devices” workflow
+    - the equivalent VS Code tasks / Codex local-environment actions can be used as wrappers around the same commands
+  - Automated browser/integration testing:
+    - add Playwright for repeatable end-to-end runs against the extension + local server
+    - prefer persistent Chromium contexts / extension-loaded runs that mirror the repo’s existing pair-mode workflow as closely as practical
+    - use Playwright for convergence, restart/reconnect, large restore/open, and loop-prevention scenarios
+  - Logic/unit-style testing:
+    - add Vitest for pure logic and data-flow coverage that does not need a real browser
+    - use it for reconciliation helpers, Yjs/Dexie materialization logic, matching/diff helpers, and server-side persistence/bootstrap helpers where practical
+  - Baseline verification gates:
+    - `pnpm typecheck` on every meaningful change
+    - `pnpm build` when validating larger test-harness or integration changes
+- Instrument the main hot paths before broad optimization work:
+  - reconcile duration and tabs touched
+  - materializer duration and rows written
+  - browser apply duration and no-op rate
+  - Yjs update sizes / frequency
+  - server persist durations / payload sizes
+- Add repeatable stress scenarios that reflect likely real usage:
+  - medium workspace: ~50–100 tabs
+  - heavy workspace: ~200–500 tabs
+  - large restore/open bursts
+  - two-profile sync with concurrent edits
+  - restart / reconnect / wake-from-sleep flows
+- Build a broader Phase 4 regression test suite around those scenarios:
+  - correctness checks for convergence, loop prevention, and recovery after restart/reconnect
+  - regression coverage for linked-window reconcile/apply behavior
+  - restore/open/history safety checks for aggressive mirror-mode sync
+  - a mix of Playwright-driven automation, Vitest coverage for logic-heavy pieces, and documented repeatable manual checks where full automation is not yet practical
+- Use the existing two-profile workflow as the starting point, then add lightweight scripts/manual harnesses as needed so runs are repeatable.
+- Incorporate the instrumentation into that test suite so every meaningful run produces comparable measurements instead of ad hoc logs.
+- Record simple baselines for:
+  - time to local reconcile after tab changes
+  - time to remote convergence across two profiles
+  - time to open/restore large groups
+  - Dexie rows written for a small change vs a large change
+  - server bytes written / persisted per user action
+- Define a few practical “good enough for v1” thresholds so decisions are grounded in observed behavior, not guesswork.
+- Use these numbers to decide:
+  - which Phase 4D scaling items are actually needed
+  - whether some Phase 4C optimization items can be deferred safely
+  - where the biggest current bottleneck really is (reconcile, materialize, apply, or server persistence)
+
+#### Phase 4C — High-leverage client + server performance (should-do)
+
+- Client-side write/reconcile performance
+  - Keep `syncTabGroupFromWindow()` to one `wsDoc.transact()` per reconcile.
+  - Update only changed tab entries / order; avoid touching `updatedAt` unless a tab or group actually changed.
+  - Reduce reconcile cost so work scales with “changed tabs”, not “total tabs in window”.
+- Materializer performance
+  - Stop full-workspace rematerialization on every Yjs update.
+  - Preferred target: make `materializeWorkspaceOnce()` incremental.
+  - Acceptable intermediate step: coalesce more aggressively so a burst of updates yields at most one materialize pass per workspace “tick”.
+- Deduplicate apply triggers
+  - A single logical change should schedule at most one browser “apply” pass.
+  - Avoid duplicated triggers from overlapping channels such as runtime messaging and `BroadcastChannel` invalidation.
+- Browser tab apply performance
+  - Optimize reconcile/apply matching to avoid O(n²) URL scans in both directions; build URL → tab-list maps once where needed.
+  - Reduce full `tabs.query()` scans when narrower queries are sufficient.
+  - Batch browser tab operations where possible (moves/creates/removals) to reduce API churn during large applies.
+  - Add “tab storm” protection for large restores/opens:
+    - batch creates
+    - optionally open in chunks / gradually
+    - prefer discarded/lazy-open behavior where browser support is good enough
+- Dexie hot paths
+  - Replace hot-path full scans (`Table.filter`) and `.sortBy("position")` usage with proper indexes where profiling shows value.
+  - Likely indexes: `[workspaceId+position]`, `[groupId+position]`, and any compound indexes needed for common stats/list views.
+  - Move history-retention pruning off the critical write path.
+- UI/query performance
+  - Avoid N+1 workspace/group stats queries; cache counts during materialization or compute via batched/indexed queries.
+  - Scope UI invalidations (workspace/entity) so unrelated hooks do not re-run on every change.
+- Server-side write efficiency
+  - Reduce write amplification as docs grow:
+    - prefer incremental updates + periodic checkpoints over rewriting full doc state every time
+    - compress large payloads where it helps materially
+  - Bootstrap efficiency: use Yjs state vectors / diff-based responses so clients that already have most state only receive what they are missing.
+
+#### Phase 4D — Scaling work (defer unless measurement says it matters)
+
+- Connect only to active workspaces (for example: selected workspace + workspaces with linked windows); keep inactive workspaces local-only until needed.
+- Lazy-load/unload workspace docs and WebSocket providers so inactive workspaces do not consume memory/connections forever.
+- Add doc compaction/checkpoint strategy if long-lived docs grow too large.
+- Consider WebSocket multiplexing only if “one socket per workspace doc” becomes a measured bottleneck.
+- Make reconcile increasingly incremental / event-driven, while keeping a periodic full resync as the safety net.
+
+**Exit criteria:** no silent data loss on disconnect/restart; no self-reinforcing sync loops; startup/wake resync is reliable; linked windows converge predictably; repeatable stress tests exist for multi-profile sync and large workspaces; phase 4C decisions are justified by measurements; heavy use (hundreds of tabs) remains acceptable; performance work scales mostly with changes, not total tab count.
 
 ### Phase 5 — Search + history UX (2–3 weeks)
 

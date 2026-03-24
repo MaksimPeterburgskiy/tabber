@@ -88,12 +88,11 @@ function isSameConfig(a: TabberSyncConfig, b: TabberSyncConfig): boolean {
   );
 }
 
-function syncStateKey(config: TabberSyncConfig, ownerActive: boolean): string {
+function syncStateKey(config: TabberSyncConfig): string {
   return JSON.stringify({
     enabled: config.enabled,
     serverUrl: normalizeServerUrl(config.serverUrl),
     token: config.token,
-    ownerActive,
   });
 }
 
@@ -144,7 +143,7 @@ async function bootstrapHandleFromServer(
   handle: InternalHandle,
   config: TabberSyncConfig
 ): Promise<boolean> {
-  if (!syncOwnerActive || !config.enabled || !config.serverUrl) return false;
+  if (!config.enabled || !config.serverUrl) return false;
   if (handle.bootstrapPromise) return handle.bootstrapPromise;
 
   handle.bootstrapPromise = (async () => {
@@ -185,8 +184,11 @@ async function bootstrapHandleFromServer(
   return handle.bootstrapPromise;
 }
 
-async function applyConfigToHandle(handle: InternalHandle, config: TabberSyncConfig): Promise<void> {
-  const desiredEnabled = syncOwnerActive && config.enabled && !!config.serverUrl;
+async function applyConfigToHandle(
+  handle: InternalHandle,
+  config: TabberSyncConfig
+): Promise<void> {
+  const desiredEnabled = config.enabled && !!config.serverUrl;
   if (!desiredEnabled) {
     destroyProvider(handle);
     return;
@@ -203,25 +205,39 @@ async function applyConfigToHandle(handle: InternalHandle, config: TabberSyncCon
     });
   }
 
-  if (!syncOwnerActive) return;
   handle.wsProvider?.connect();
 }
 
 async function ensureHandleSyncState(handle: InternalHandle): Promise<void> {
-  const desiredKey = syncStateKey(syncConfig, syncOwnerActive);
-  if (!handle.syncStatePromise && handle.appliedSyncStateKey === desiredKey) return;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const desiredKey = syncStateKey(syncConfig);
+    if (!handle.syncStatePromise && handle.appliedSyncStateKey === desiredKey) return;
 
-  if (!handle.syncStatePromise) {
-    handle.syncStatePromise = applyConfigToHandle(handle, syncConfig)
-      .then(() => {
-        handle.appliedSyncStateKey = desiredKey;
-      })
-      .finally(() => {
-        handle.syncStatePromise = null;
-      });
+    if (!handle.syncStatePromise) {
+      const configSnapshot = {
+        enabled: syncConfig.enabled,
+        serverUrl: syncConfig.serverUrl,
+        token: syncConfig.token,
+      };
+      const desiredKeySnapshot = desiredKey;
+
+      handle.syncStatePromise = applyConfigToHandle(handle, configSnapshot)
+        .then(() => {
+          handle.appliedSyncStateKey = desiredKeySnapshot;
+        })
+        .finally(() => {
+          handle.syncStatePromise = null;
+        });
+    }
+
+    await handle.syncStatePromise;
   }
 
-  await handle.syncStatePromise;
+  console.warn("[Tabber] Sync handle state did not settle after retries:", {
+    docName: handle.docName,
+    desiredKey: syncStateKey(syncConfig),
+    appliedSyncStateKey: handle.appliedSyncStateKey,
+  });
 }
 
 async function createHandle(docName: string): Promise<InternalHandle> {
@@ -342,9 +358,6 @@ export function getTabberSyncConfig(): TabberSyncConfig {
 export async function setTabberSyncOwnerActive(next: boolean): Promise<void> {
   if (syncOwnerActive === next) return;
   syncOwnerActive = next;
-
-  const handles = [rootHandle, ...workspaceHandles.values()].filter((handle): handle is InternalHandle => !!handle);
-  await Promise.all(handles.map((handle) => ensureHandleSyncState(handle)));
 }
 
 export function tabberWsSyncBaseUrlFromServerBaseUrl(serverBaseUrl: string): string {

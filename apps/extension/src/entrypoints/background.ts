@@ -69,6 +69,7 @@ interface PersistedBackgroundRuntimeState {
 
 const BACKGROUND_RUNTIME_STATE_KEY = "tabber:background-runtime-state";
 let runtimeStatePersistPromise: Promise<void> | null = null;
+let runtimeStatePersistDirty = false;
 
 type StorageAreaLike = Pick<Browser.storage.StorageArea, "get" | "set">;
 
@@ -457,13 +458,17 @@ function snapshotBackgroundRuntimeState(): PersistedBackgroundRuntimeState {
 }
 
 function persistBackgroundRuntimeStateSoon(): void {
+  runtimeStatePersistDirty = true;
   if (runtimeStatePersistPromise) return;
   runtimeStatePersistPromise = Promise.resolve()
     .then(async () => {
       const storageArea = getSessionStorageArea();
-      await storageArea.set({
-        [BACKGROUND_RUNTIME_STATE_KEY]: snapshotBackgroundRuntimeState(),
-      });
+      while (runtimeStatePersistDirty) {
+        runtimeStatePersistDirty = false;
+        await storageArea.set({
+          [BACKGROUND_RUNTIME_STATE_KEY]: snapshotBackgroundRuntimeState(),
+        });
+      }
     })
     .catch((error) => {
       console.warn("[Tabber] Failed to persist background runtime state:", error);
@@ -527,7 +532,8 @@ async function restoreBackgroundRuntimeState(): Promise<void> {
 
   for (const [windowId, state] of autoUpdateRetryState.entries()) {
     if (state.notBefore <= now) {
-      scheduleAutoUpdateRetryTimer(windowId, state);
+      autoUpdateRetryState.delete(windowId);
+      void requestAutoUpdate(windowId, state.groupId, `${state.reason}:restored-retry`).catch(() => undefined);
       continue;
     }
     scheduleAutoUpdateRetryTimer(windowId, state);
@@ -843,25 +849,21 @@ async function registerOpenDashboardContextMenu(): Promise<void> {
 export default defineBackground(() => {
   console.log("[Tabber] Background service worker started");
 
-  configureYjsSyncFromSettings().catch((err) => {
-    console.warn("[Tabber] Failed to configure sync:", err);
-  });
-
-  restoreBackgroundRuntimeState().catch((err) => {
-    console.warn("[Tabber] Failed to restore background runtime state:", err);
-  });
-
-  initializeSessions().catch((err) => {
-    console.warn("[Tabber] Failed to initialize sessions:", err);
-  });
-
-  startTabberSyncOwnerLease({
-    role: "background",
-    onOwnershipChange: async (isOwner) => {
-      await setBackgroundSyncOwnership(isOwner);
-    },
-  }).catch((err) => {
-    console.warn("[Tabber] Failed to start background sync ownership:", err);
+  void (async () => {
+    const sessionInitPromise = initializeSessions();
+    await Promise.all([
+      configureYjsSyncFromSettings(),
+      restoreBackgroundRuntimeState(),
+      sessionInitPromise,
+    ]);
+    await startTabberSyncOwnerLease({
+      role: "background",
+      onOwnershipChange: async (isOwner) => {
+        await setBackgroundSyncOwnership(isOwner);
+      },
+    });
+  })().catch((err) => {
+    console.warn("[Tabber] Failed to bootstrap background sync:", err);
   });
 
   // Keep sync configuration fresh when the dashboard updates settings.

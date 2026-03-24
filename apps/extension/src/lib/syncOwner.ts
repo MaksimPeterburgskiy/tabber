@@ -135,8 +135,15 @@ export async function startTabberSyncOwnerLease(
 
     if (currentIsSelf || currentExpired || canPreempt) {
       await writeLease(storageArea, ownerId, params.role);
-      await emitOwnership(true);
-      ensureRenewTimer();
+      const confirmed = await readLease(storageArea);
+      if (confirmed?.ownerId === ownerId) {
+        await emitOwnership(true);
+        ensureRenewTimer();
+        return;
+      }
+
+      clearRenewTimer();
+      await emitOwnership(false);
       return;
     }
 

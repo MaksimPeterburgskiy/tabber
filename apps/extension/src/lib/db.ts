@@ -339,9 +339,18 @@ const DEFAULT_UPDATE_CAUSE: TabberDocUpdateCause = {
   applyToLinkedWindows: false,
 };
 
+function createLocalRootMutationCause(reason: string): TabberDocUpdateCause {
+  return {
+    source: "local-generic",
+    applyToLinkedWindows: false,
+    reason,
+  };
+}
+
 let yjsStorageReadyPromise: Promise<void> | null = null;
 let materializerActive = false;
 let rootMaterializeTimer: number | undefined;
+let materializerSettleTimer: number | undefined;
 let pendingRootCause: TabberDocUpdateCause | null = null;
 const workspaceMaterializeTimers = new Map<string, number>();
 const pendingWorkspaceCauses = new Map<string, TabberDocUpdateCause>();
@@ -760,6 +769,20 @@ async function startYjsMaterializer(): Promise<void> {
     applyToLinkedWindows: true,
     reason: "owner-activation",
   });
+
+  if (materializerSettleTimer !== undefined) clearTimeout(materializerSettleTimer);
+  materializerSettleTimer = setTimeout(() => {
+    materializerSettleTimer = undefined;
+    if (!materializerActive) return;
+    void ensureWorkspaceListenersMatchRoot().catch((err) =>
+      console.warn("[Tabber] Failed to re-sync workspace listeners after activation:", err)
+    );
+    scheduleMaterializeRoot({
+      source: "remote",
+      applyToLinkedWindows: true,
+      reason: "owner-activation-settle",
+    });
+  }, 1_000) as unknown as number;
 }
 
 function stopYjsMaterializer(): void {
@@ -771,6 +794,10 @@ function stopYjsMaterializer(): void {
   if (rootMaterializeTimer !== undefined) {
     clearTimeout(rootMaterializeTimer);
     rootMaterializeTimer = undefined;
+  }
+  if (materializerSettleTimer !== undefined) {
+    clearTimeout(materializerSettleTimer);
+    materializerSettleTimer = undefined;
   }
   pendingRootCause = null;
 
@@ -868,6 +895,8 @@ export async function createWorkspace(
   root.doc.transact(() => {
     yWorkspaces.set(workspace.id, workspace);
   });
+
+  await materializeRootOnce(createLocalRootMutationCause("workspace-create"));
   return workspace;
 }
 
@@ -893,6 +922,8 @@ export async function updateWorkspace(
   root.doc.transact(() => {
     yWorkspaces.set(id, { ...existing, ...updates, id, createdAt: existing.createdAt, updatedAt: now() });
   });
+
+  await materializeRootOnce(createLocalRootMutationCause("workspace-update"));
 }
 
 export async function deleteWorkspace(id: string): Promise<void> {
@@ -916,6 +947,8 @@ export async function deleteWorkspace(id: string): Promise<void> {
   root.doc.transact(() => {
     yWorkspaces.delete(id);
   });
+
+  await materializeRootOnce(createLocalRootMutationCause("workspace-delete"));
 }
 
 // ============================================

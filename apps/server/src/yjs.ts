@@ -270,6 +270,15 @@ export async function getPersistedYjsUpdate(docName: string): Promise<Uint8Array
   }
 }
 
+export async function getLatestYjsUpdate(docName: string): Promise<Uint8Array | null> {
+  const active = docs.get(docName);
+  if (active) {
+    return Y.encodeStateAsUpdate(active);
+  }
+
+  return getPersistedYjsUpdate(docName);
+}
+
 export function getYjsHealthStats(): { activeDocuments: number; connections: number } {
   const activeDocuments = docs.size;
   let connections = 0;

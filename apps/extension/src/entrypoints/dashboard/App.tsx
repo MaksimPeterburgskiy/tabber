@@ -126,6 +126,7 @@ function AppContent() {
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
   const [pendingLinkConfirmation, setPendingLinkConfirmation] = useState<PendingLinkConfirmation | null>(null);
   const [linkingGroupId, setLinkingGroupId] = useState<string | null>(null);
+  const [syncConfigReady, setSyncConfigReady] = useState(false);
 
   const settings = useAppSettings();
   const workspaces = useWorkspaces();
@@ -138,16 +139,29 @@ function AppContent() {
   // Keep this dashboard page connected after reloads. The background service worker is not persistent in MV3,
   // so we need to configure sync in UI contexts too.
   useEffect(() => {
+    let cancelled = false;
     if (!settings) return;
+    setSyncConfigReady(false);
     const serverUrl = settings.selfHostMode ? tabberWsSyncBaseUrlFromServerBaseUrl(settings.selfHostServerUrl) : "";
     void setTabberSyncConfig({
       enabled: settings.selfHostMode && !!serverUrl,
       serverUrl,
       token: settings.selfHostAuthToken,
-    });
+    })
+      .catch((error) => {
+        console.warn("[Tabber] Failed to configure dashboard sync:", error);
+      })
+      .finally(() => {
+        if (!cancelled) setSyncConfigReady(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [settings]);
 
   useEffect(() => {
+    if (!syncConfigReady) return;
     let cancelled = false;
     let stopLease: (() => Promise<void>) | null = null;
 
@@ -175,7 +189,7 @@ function AppContent() {
         void stopLease();
       }
     };
-  }, []);
+  }, [syncConfigReady]);
 
   useEffect(() => {
     loadCurrentTabs();

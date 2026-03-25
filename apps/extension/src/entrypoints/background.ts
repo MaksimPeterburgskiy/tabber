@@ -741,7 +741,11 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
         scheduleReconcileTimer(windowId);
       }
     } catch (err) {
-      if (isNoSuchWindowError(err)) return;
+      if (isNoSuchWindowError(err)) {
+        clearAutoUpdateRetryState(windowId);
+        await unlinkWindowByBrowserId(windowId).catch(() => undefined);
+        return;
+      }
 
       const message = String(err);
       if (message.includes("Tab group not found:")) {

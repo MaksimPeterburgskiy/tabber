@@ -44,7 +44,23 @@ async function writePersistedState(docName: string, state: Uint8Array): Promise<
 }
 
 const persistTimers = new Map<string, NodeJS.Timeout>();
+const persistWrites = new Map<string, Promise<void>>();
 const finalizingDocs = new Map<string, Promise<void>>();
+
+function enqueuePersistWrite(docName: string, state: Uint8Array): Promise<void> {
+  const previous = persistWrites.get(docName) ?? Promise.resolve();
+  const next = previous
+    .catch(() => undefined)
+    .then(() => writePersistedState(docName, state))
+    .finally(() => {
+      if (persistWrites.get(docName) === next) {
+        persistWrites.delete(docName);
+      }
+    });
+
+  persistWrites.set(docName, next);
+  return next;
+}
 
 async function flushPersistNow(doc: WSSharedDoc): Promise<void> {
   const pending = persistTimers.get(doc.name);
@@ -53,7 +69,7 @@ async function flushPersistNow(doc: WSSharedDoc): Promise<void> {
     persistTimers.delete(doc.name);
   }
 
-  await writePersistedState(doc.name, Y.encodeStateAsUpdate(doc));
+  await enqueuePersistWrite(doc.name, Y.encodeStateAsUpdate(doc));
 }
 
 function schedulePersist(doc: WSSharedDoc): void {
@@ -61,7 +77,7 @@ function schedulePersist(doc: WSSharedDoc): void {
 
   const timer = setTimeout(() => {
     persistTimers.delete(doc.name);
-    void writePersistedState(doc.name, Y.encodeStateAsUpdate(doc)).catch((err) => {
+    void enqueuePersistWrite(doc.name, Y.encodeStateAsUpdate(doc)).catch((err) => {
       console.error("[Tabber] Failed to persist Yjs doc:", doc.name, err);
     });
   }, PERSIST_DEBOUNCE_MS);
@@ -161,9 +177,12 @@ function finalizeDocIfIdle(doc: WSSharedDoc): void {
   if (doc.conns.size !== 0) return;
   if (finalizingDocs.has(doc.name)) return;
 
-  docs.delete(doc.name);
-
   const finalizePromise = flushPersistNow(doc)
+    .then(() => {
+      if (doc.conns.size === 0 && docs.get(doc.name) === doc) {
+        docs.delete(doc.name);
+      }
+    })
     .catch((err) => {
       console.error("[Tabber] Failed to flush Yjs doc on disconnect:", doc.name, err);
     })

@@ -27,6 +27,8 @@ import {
     deleteTabGroupSnapshot,
     deleteTabGroup,
     deleteWorkspace,
+    getTabGroup,
+    getWindowMappingByBrowserId,
     getNextTabGroupName,
     applyTabGroupToWindow,
     openTabGroup,
@@ -134,6 +136,7 @@ function AppContent() {
   const [saveSessionWorkspaceId, setSaveSessionWorkspaceId] = useState<string | null>(null);
   const [currentTabs, setCurrentTabs] = useState<CurrentTab[]>([]);
   const [currentWindowId, setCurrentWindowId] = useState<number | null>(null);
+  const [hasLoadedCurrentWindow, setHasLoadedCurrentWindow] = useState(false);
   const [isCreatingWorkspace, setIsCreatingWorkspace] = useState(false);
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
   const [pendingLinkConfirmation, setPendingLinkConfirmation] = useState<PendingLinkConfirmation | null>(null);
@@ -214,27 +217,59 @@ function AppContent() {
     loadCurrentTabs();
   }, []);
 
+  async function getPreferredWorkspaceId(availableWorkspaces: WorkspaceRecord[]): Promise<string | null> {
+    if (availableWorkspaces.length === 0) return null;
+
+    if (currentWindowId !== null) {
+      const mapping = await getWindowMappingByBrowserId(currentWindowId);
+      if (mapping?.isLinked) {
+        const group = await getTabGroup(mapping.groupId);
+        if (group && availableWorkspaces.some((workspace) => workspace.id === group.workspaceId)) {
+          return group.workspaceId;
+        }
+      }
+    }
+
+    return availableWorkspaces[0]?.id ?? null;
+  }
+
   // Auto-select linked workspace (or first) when workspaces load and none selected
   useEffect(() => {
-    if (workspaces && workspaces.length > 0 && !selectedWorkspaceId) {
-      const preferred =
-        linkedWorkspaceId && workspaces.some((w) => w.id === linkedWorkspaceId)
-          ? linkedWorkspaceId
-          : workspaces[0].id;
-      setSelectedWorkspaceId(preferred);
-    }
-  }, [workspaces, selectedWorkspaceId, linkedWorkspaceId]);
+    if (!hasLoadedCurrentWindow) return;
+    if (!workspaces || workspaces.length === 0) return;
+    if (selectedWorkspaceId) return;
+
+    let cancelled = false;
+
+    void getPreferredWorkspaceId(workspaces).then((preferred) => {
+      if (!cancelled && preferred) {
+        setSelectedWorkspaceId(preferred);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentWindowId, hasLoadedCurrentWindow, selectedWorkspaceId, workspaces]);
 
   // Fallback when selected workspace is removed
   useEffect(() => {
+    if (!hasLoadedCurrentWindow) return;
     if (!workspaces || workspaces.length === 0) return;
     if (selectedWorkspaceId && workspaces.some((w) => w.id === selectedWorkspaceId)) return;
-    const preferred =
-      linkedWorkspaceId && workspaces.some((w) => w.id === linkedWorkspaceId)
-        ? linkedWorkspaceId
-        : workspaces[0].id;
-    setSelectedWorkspaceId(preferred);
-  }, [workspaces, selectedWorkspaceId, linkedWorkspaceId]);
+
+    let cancelled = false;
+
+    void getPreferredWorkspaceId(workspaces).then((preferred) => {
+      if (!cancelled && preferred) {
+        setSelectedWorkspaceId(preferred);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentWindowId, hasLoadedCurrentWindow, selectedWorkspaceId, workspaces]);
 
   useEffect(() => {
     if (!showSaveSession) return;
@@ -268,11 +303,15 @@ function AppContent() {
   }
 
   async function loadCurrentTabs() {
-    const currentWindow = await browser.windows.getCurrent();
-    if (!currentWindow.id) return;
+    try {
+      const currentWindow = await browser.windows.getCurrent();
+      if (!currentWindow.id) return;
 
-    setCurrentWindowId(currentWindow.id);
-    setCurrentTabs(await getSyncableTabsForWindow(currentWindow.id));
+      setCurrentWindowId(currentWindow.id);
+      setCurrentTabs(await getSyncableTabsForWindow(currentWindow.id));
+    } finally {
+      setHasLoadedCurrentWindow(true);
+    }
   }
 
   async function confirmAndLinkGroup(group: TabGroupRecord) {

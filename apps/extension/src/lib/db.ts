@@ -1615,9 +1615,6 @@ export async function applyTabGroupToWindow(
   if (!group) throw new Error(`Tab group not found: ${groupId}`);
 
   const tabEntries = await getTabEntriesForGroup(groupId);
-  if (tabEntries.length === 0) {
-    throw new Error("Tab group has no tabs");
-  }
 
   if (options.link) {
     const existingForGroup = await getWindowMapping(groupId);
@@ -1632,7 +1629,10 @@ export async function applyTabGroupToWindow(
     }
   }
 
-  await syncWindowFromTabGroup(browserWindowId, groupId);
+  // Only sync tabs if the group has entries; empty groups can still be linked
+  if (tabEntries.length > 0) {
+    await syncWindowFromTabGroup(browserWindowId, groupId);
+  }
 
   if (options.link) {
     await setWindowMapping(groupId, browserWindowId, true);

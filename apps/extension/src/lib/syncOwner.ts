@@ -190,7 +190,20 @@ export async function startTabberSyncOwnerLease(
     void syncLease();
   }, LEASE_CHECK_MS) as unknown as number;
 
-  await syncLease();
+  try {
+    await syncLease();
+  } catch (error) {
+    stopped = true;
+    clearRenewTimer();
+    if (checkTimer !== undefined) {
+      clearInterval(checkTimer);
+      checkTimer = undefined;
+    }
+    browser.storage.onChanged.removeListener(onStorageChanged);
+    await releaseIfOwned().catch(() => undefined);
+    await emitOwnership(false).catch(() => undefined);
+    throw error;
+  }
 
   return {
     stop: async () => {

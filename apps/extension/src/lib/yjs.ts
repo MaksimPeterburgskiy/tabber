@@ -22,19 +22,63 @@ export interface TabberYjsDocHandle {
   ready: Promise<void>;
 }
 
-let syncConfig: TabberSyncConfig = { enabled: false, serverUrl: "", token: "" };
+export interface TabberDocUpdateCause {
+  source: "remote" | "local-reconcile" | "local-explicit" | "local-generic";
+  applyToLinkedWindows: boolean;
+  windowId?: number;
+  groupId?: string;
+  reason?: string;
+}
+
+interface TabberYjsOrigin {
+  __tabberOrigin: true;
+  source: "bootstrap-remote" | "local-reconcile" | "local-explicit";
+  windowId?: number;
+  groupId?: string;
+  reason?: string;
+}
 
 type InternalHandle = TabberYjsDocHandle & {
   persistence: IndexeddbPersistence;
   wsProvider: WebsocketProvider | null;
   wsServerUrl: string | null;
+  syncStatePromise: Promise<void> | null;
+  bootstrapPromise: Promise<boolean> | null;
+  appliedSyncStateKey: string | null;
 };
+
+let syncConfig: TabberSyncConfig = { enabled: false, serverUrl: "", token: "" };
+let syncOwnerActive = false;
 
 let rootHandle: InternalHandle | null = null;
 const workspaceHandles = new Map<string, InternalHandle>();
+const wsProviderOrigins = new WeakSet<object>();
+const BOOTSTRAP_TIMEOUT_MS = 5_000;
 
 function normalizeServerUrl(raw: string): string {
   return raw.replace(/\/+$/, "");
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function fromBase64(value: string): Uint8Array {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function tabberBootstrapUrlFromWsSyncBaseUrl(serverUrl: string): string {
+  const normalized = normalizeServerUrl(serverUrl);
+  const parsed = new URL(normalized);
+  const protocol =
+    parsed.protocol === "wss:" ? "https:" : parsed.protocol === "ws:" ? "http:" : parsed.protocol;
+  const pathname = parsed.pathname.replace(/\/sync$/, "").replace(/\/+$/, "");
+  return `${protocol}//${parsed.host}${pathname}/bootstrap`;
 }
 
 function isSameConfig(a: TabberSyncConfig, b: TabberSyncConfig): boolean {
@@ -45,77 +89,169 @@ function isSameConfig(a: TabberSyncConfig, b: TabberSyncConfig): boolean {
   );
 }
 
-function applyConfigToHandle(handle: InternalHandle, config: TabberSyncConfig): void {
-  const desiredEnabled = config.enabled && !!config.serverUrl;
+function syncStateKey(config: TabberSyncConfig): string {
+  return JSON.stringify({
+    enabled: config.enabled,
+    serverUrl: normalizeServerUrl(config.serverUrl),
+    token: config.token,
+  });
+}
+
+function createOrigin(
+  source: TabberYjsOrigin["source"],
+  extras: Omit<TabberYjsOrigin, "__tabberOrigin" | "source"> = {}
+): TabberYjsOrigin {
+  return {
+    __tabberOrigin: true,
+    source,
+    ...extras,
+  };
+}
+
+function isTabberOrigin(origin: unknown): origin is TabberYjsOrigin {
+  if (!origin || typeof origin !== "object") return false;
+  return (origin as Partial<TabberYjsOrigin>).__tabberOrigin === true;
+}
+
+function isWsProviderOrigin(origin: unknown): boolean {
+  return !!origin && typeof origin === "object" && wsProviderOrigins.has(origin as object);
+}
+
+function destroyProvider(handle: InternalHandle): void {
+  if (!handle.wsProvider) return;
+  handle.wsProvider.destroy();
+  handle.wsProvider = null;
+  handle.wsServerUrl = null;
+}
+
+function ensureProvider(handle: InternalHandle, config: TabberSyncConfig): void {
   const desiredUrl = normalizeServerUrl(config.serverUrl);
-
-  if (!desiredEnabled) {
-    if (handle.wsProvider) {
-      handle.wsProvider.destroy();
-      handle.wsProvider = null;
-    }
-    handle.wsServerUrl = null;
-    return;
-  }
-
-  if (!handle.wsProvider) {
+  if (!handle.wsProvider || handle.wsServerUrl !== desiredUrl) {
+    destroyProvider(handle);
     handle.wsProvider = new WebsocketProvider(desiredUrl, handle.docName, handle.doc, {
+      connect: false,
       params: { token: config.token },
     });
+    wsProviderOrigins.add(handle.wsProvider as object);
     handle.wsServerUrl = desiredUrl;
     return;
   }
 
-  // If the server URL changed, recreate the provider.
-  if (handle.wsServerUrl !== desiredUrl) {
-    handle.wsProvider.destroy();
-    handle.wsProvider = new WebsocketProvider(desiredUrl, handle.docName, handle.doc, {
-      params: { token: config.token },
-    });
-    handle.wsServerUrl = desiredUrl;
-    return;
-  }
-
-  // Token changes take effect on next reconnect.
   handle.wsProvider.params = { token: config.token };
 }
 
-export function setTabberSyncConfig(next: TabberSyncConfig): void {
-  if (isSameConfig(syncConfig, next)) return;
+async function bootstrapHandleFromServer(
+  handle: InternalHandle,
+  config: TabberSyncConfig
+): Promise<boolean> {
+  if (!config.enabled || !config.serverUrl) return false;
+  if (handle.bootstrapPromise) return handle.bootstrapPromise;
 
-  syncConfig = {
-    enabled: next.enabled,
-    serverUrl: normalizeServerUrl(next.serverUrl),
-    token: next.token,
-  };
+  handle.bootstrapPromise = (async () => {
+    const bootstrapUrl = new URL(tabberBootstrapUrlFromWsSyncBaseUrl(config.serverUrl));
+    bootstrapUrl.searchParams.set("docName", handle.docName);
 
-  if (rootHandle) applyConfigToHandle(rootHandle, syncConfig);
-  for (const handle of workspaceHandles.values()) applyConfigToHandle(handle, syncConfig);
+    const stateVector = Y.encodeStateVector(handle.doc);
+    if (stateVector.length > 0) {
+      bootstrapUrl.searchParams.set("stateVectorBase64", toBase64(stateVector));
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), BOOTSTRAP_TIMEOUT_MS) as unknown as number;
+
+    try {
+      const response = await fetch(bootstrapUrl.toString(), {
+        headers: config.token
+          ? {
+              Authorization: `Bearer ${config.token}`,
+            }
+          : undefined,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        throw new Error(`Bootstrap failed (${response.status}) for ${handle.docName}`);
+      }
+
+      const payload = (await response.json()) as {
+        updateBase64?: string | null;
+      };
+      if (!payload.updateBase64) return false;
+
+      const update = fromBase64(payload.updateBase64);
+      if (update.length === 0) return false;
+
+      Y.applyUpdate(handle.doc, update, createOrigin("bootstrap-remote"));
+      return true;
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new Error(`Bootstrap timed out after ${BOOTSTRAP_TIMEOUT_MS}ms for ${handle.docName}`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  })().finally(() => {
+    handle.bootstrapPromise = null;
+  });
+
+  return handle.bootstrapPromise;
 }
 
-export function getTabberSyncConfig(): TabberSyncConfig {
-  return syncConfig;
-}
+async function applyConfigToHandle(
+  handle: InternalHandle,
+  config: TabberSyncConfig
+): Promise<void> {
+  const desiredEnabled = config.enabled && !!config.serverUrl;
+  if (!desiredEnabled) {
+    destroyProvider(handle);
+    return;
+  }
 
-export function tabberWsSyncBaseUrlFromServerBaseUrl(serverBaseUrl: string): string {
-  const raw = serverBaseUrl.trim();
-  if (!raw) return "";
+  ensureProvider(handle, config);
 
   try {
-    const parsed = new URL(raw);
-    const proto = parsed.protocol === "https:" ? "wss:" : parsed.protocol === "http:" ? "ws:" : parsed.protocol;
-    const base = `${proto}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, "");
-    return base.endsWith("/sync") ? base : `${base}/sync`;
-  } catch {
-    // Fallback for inputs that aren't valid URLs.
-    const base = raw.replace(/\/+$/, "");
-    if (base.startsWith("ws://") || base.startsWith("wss://")) {
-      return base.endsWith("/sync") ? base : `${base}/sync`;
-    }
-    if (base.startsWith("http://")) return tabberWsSyncBaseUrlFromServerBaseUrl(base.replace(/^http:\/\//, "ws://"));
-    if (base.startsWith("https://")) return tabberWsSyncBaseUrlFromServerBaseUrl(base.replace(/^https:\/\//, "wss://"));
-    return base.endsWith("/sync") ? base : `${base}/sync`;
+    await bootstrapHandleFromServer(handle, config);
+  } catch (error) {
+    console.warn("[Tabber] Failed to bootstrap Yjs doc before connect:", {
+      docName: handle.docName,
+      error,
+    });
   }
+
+  handle.wsProvider?.connect();
+}
+
+async function ensureHandleSyncState(handle: InternalHandle): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const desiredKey = syncStateKey(syncConfig);
+    if (!handle.syncStatePromise && handle.appliedSyncStateKey === desiredKey) return;
+
+    if (!handle.syncStatePromise) {
+      const configSnapshot = {
+        enabled: syncConfig.enabled,
+        serverUrl: syncConfig.serverUrl,
+        token: syncConfig.token,
+      };
+      const desiredKeySnapshot = desiredKey;
+
+      handle.syncStatePromise = applyConfigToHandle(handle, configSnapshot)
+        .then(() => {
+          handle.appliedSyncStateKey = desiredKeySnapshot;
+        })
+        .finally(() => {
+          handle.syncStatePromise = null;
+        });
+    }
+
+    await handle.syncStatePromise;
+  }
+
+  console.warn("[Tabber] Sync handle state did not settle after retries:", {
+    docName: handle.docName,
+    desiredKey: syncStateKey(syncConfig),
+    appliedSyncStateKey: handle.appliedSyncStateKey,
+  });
 }
 
 async function createHandle(docName: string): Promise<InternalHandle> {
@@ -126,34 +262,150 @@ async function createHandle(docName: string): Promise<InternalHandle> {
     persistence.once("synced", () => resolve());
   });
 
-  const handle: InternalHandle = {
+  return {
     docName,
     doc,
     persistence,
     wsProvider: null,
     wsServerUrl: null,
     ready,
+    syncStatePromise: null,
+    bootstrapPromise: null,
+    appliedSyncStateKey: null,
   };
-  applyConfigToHandle(handle, syncConfig);
+}
 
-  return handle;
+async function getOrCreateRootHandle(): Promise<InternalHandle> {
+  if (!rootHandle) rootHandle = await createHandle(TABBER_YJS_ROOT_DOC_NAME);
+  await rootHandle.ready;
+  await ensureHandleSyncState(rootHandle);
+  return rootHandle;
+}
+
+async function getOrCreateWorkspaceHandle(workspaceId: string): Promise<InternalHandle> {
+  const existing = workspaceHandles.get(workspaceId);
+  if (existing) {
+    await existing.ready;
+    await ensureHandleSyncState(existing);
+    return existing;
+  }
+
+  const created = await createHandle(tabberWorkspaceDocName(workspaceId));
+  workspaceHandles.set(workspaceId, created);
+  await created.ready;
+  await ensureHandleSyncState(created);
+  return created;
+}
+
+export function createLocalReconcileOrigin(params: {
+  windowId: number;
+  groupId: string;
+  reason?: string;
+}): TabberYjsOrigin {
+  return createOrigin("local-reconcile", params);
+}
+
+export function createLocalExplicitOrigin(params: {
+  groupId?: string;
+  reason: string;
+}): TabberYjsOrigin {
+  return createOrigin("local-explicit", params);
+}
+
+export function classifyTabberDocUpdateOrigin(origin: unknown): TabberDocUpdateCause {
+  if (isWsProviderOrigin(origin)) {
+    return {
+      source: "remote",
+      applyToLinkedWindows: true,
+    };
+  }
+
+  if (isTabberOrigin(origin)) {
+    if (origin.source === "bootstrap-remote") {
+      return {
+        source: "remote",
+        applyToLinkedWindows: true,
+      };
+    }
+
+    if (origin.source === "local-explicit") {
+      return {
+        source: "local-explicit",
+        applyToLinkedWindows: true,
+        groupId: origin.groupId,
+        reason: origin.reason,
+      };
+    }
+
+    return {
+      source: "local-reconcile",
+      applyToLinkedWindows: false,
+      windowId: origin.windowId,
+      groupId: origin.groupId,
+      reason: origin.reason,
+    };
+  }
+
+  return {
+    source: "local-generic",
+    applyToLinkedWindows: false,
+  };
+}
+
+export async function setTabberSyncConfig(next: TabberSyncConfig): Promise<void> {
+  if (isSameConfig(syncConfig, next)) return;
+
+  syncConfig = {
+    enabled: next.enabled,
+    serverUrl: normalizeServerUrl(next.serverUrl),
+    token: next.token,
+  };
+
+  const handles = [rootHandle, ...workspaceHandles.values()].filter((handle): handle is InternalHandle => !!handle);
+  await Promise.all(handles.map((handle) => ensureHandleSyncState(handle)));
+}
+
+export function getTabberSyncConfig(): TabberSyncConfig {
+  return syncConfig;
+}
+
+export async function setTabberSyncOwnerActive(next: boolean): Promise<void> {
+  if (syncOwnerActive === next) return;
+  syncOwnerActive = next;
+}
+
+export function tabberWsSyncBaseUrlFromServerBaseUrl(serverBaseUrl: string): string {
+  const raw = serverBaseUrl.trim();
+  if (!raw) return "";
+
+  try {
+    const parsed = new URL(raw);
+    const proto =
+      parsed.protocol === "https:" ? "wss:" : parsed.protocol === "http:" ? "ws:" : parsed.protocol;
+    const base = `${proto}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, "");
+    return base.endsWith("/sync") ? base : `${base}/sync`;
+  } catch {
+    // Fallback for inputs that aren't valid URLs.
+    const base = raw.replace(/\/+$/, "");
+    if (base.startsWith("ws://") || base.startsWith("wss://")) {
+      return base.endsWith("/sync") ? base : `${base}/sync`;
+    }
+    if (base.startsWith("http://")) {
+      return tabberWsSyncBaseUrlFromServerBaseUrl(base.replace(/^http:\/\//, "ws://"));
+    }
+    if (base.startsWith("https://")) {
+      return tabberWsSyncBaseUrlFromServerBaseUrl(base.replace(/^https:\/\//, "wss://"));
+    }
+    return base.endsWith("/sync") ? base : `${base}/sync`;
+  }
 }
 
 export async function getRootDocHandle(): Promise<TabberYjsDocHandle> {
-  if (!rootHandle) rootHandle = await createHandle(TABBER_YJS_ROOT_DOC_NAME);
-  await rootHandle.ready;
-  return rootHandle;
+  return getOrCreateRootHandle();
 }
 
 export async function getWorkspaceDocHandle(
   workspaceId: string
 ): Promise<TabberYjsDocHandle> {
-  const docName = tabberWorkspaceDocName(workspaceId);
-  let handle = workspaceHandles.get(workspaceId);
-  if (!handle) {
-    handle = await createHandle(docName);
-    workspaceHandles.set(workspaceId, handle);
-  }
-  await handle.ready;
-  return handle;
+  return getOrCreateWorkspaceHandle(workspaceId);
 }

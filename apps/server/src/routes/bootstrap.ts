@@ -1,11 +1,13 @@
 import type { FastifyInstance } from "fastify";
+import * as Y from "yjs";
 import { verifyToken } from "../auth";
 import { TABBER_YJS_ROOT_DOC_NAME, tabberWorkspaceDocName } from "@tabber/shared";
-import { getPersistedYjsUpdate } from "../yjs";
+import { getLatestYjsUpdate } from "../yjs";
 
 interface BootstrapQuery {
   workspaceId?: string;
   docName?: string;
+  stateVectorBase64?: string;
 }
 
 export async function bootstrapRoutes(fastify: FastifyInstance) {
@@ -18,13 +20,24 @@ export async function bootstrapRoutes(fastify: FastifyInstance) {
         return reply.code(401).send({ error: "Unauthorized" });
       }
 
-      const { workspaceId, docName } = request.query;
+      const { workspaceId, docName, stateVectorBase64 } = request.query;
 
       const resolvedDocName =
         docName?.trim() ||
         (workspaceId ? tabberWorkspaceDocName(workspaceId) : TABBER_YJS_ROOT_DOC_NAME);
 
-      const update = await getPersistedYjsUpdate(resolvedDocName);
+      const latestUpdate = await getLatestYjsUpdate(resolvedDocName);
+      let update = latestUpdate;
+
+      if (latestUpdate && stateVectorBase64) {
+        try {
+          const stateVector = new Uint8Array(Buffer.from(stateVectorBase64, "base64"));
+          update = Y.diffUpdate(latestUpdate, stateVector);
+        } catch {
+          update = latestUpdate;
+        }
+      }
+
       return {
         docName: resolvedDocName,
         updateBase64: update ? Buffer.from(update).toString("base64") : null,
@@ -33,4 +46,3 @@ export async function bootstrapRoutes(fastify: FastifyInstance) {
     }
   );
 }
-

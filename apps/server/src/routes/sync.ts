@@ -20,7 +20,14 @@ export async function syncRoutes(fastify: FastifyInstance) {
     const docName = request.params.docName;
     fastify.log.info({ docName }, "Client connected to Yjs sync");
 
-    setupWSConnection(socket as any, docName, true);
+    void setupWSConnection(socket as any, docName, true).catch((err) => {
+      fastify.log.error({ err, docName }, "Failed to initialize Yjs sync connection");
+      try {
+        socket.close(1011, "Sync initialization failed");
+      } catch {
+        // ignore
+      }
+    });
 
     socket.on("close", () => {
       fastify.log.info({ docName }, "Client disconnected from Yjs sync");
@@ -31,4 +38,3 @@ export async function syncRoutes(fastify: FastifyInstance) {
     });
   });
 }
-

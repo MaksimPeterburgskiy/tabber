@@ -68,7 +68,9 @@ Use these worktree-aware entrypoints instead of raw `pnpm dev` when you want eac
 pnpm dev:server
 pnpm dev:extension
 pnpm dev:pair
+pnpm dev:pair:pw
 pnpm dev:worktree
+pnpm dev:worktree:pw
 pnpm worktree:env
 pnpm worktree:doctor
 ```
@@ -143,6 +145,15 @@ That starts two paired WXT browser sessions from the same checkout and opens two
 
 Fresh dev profiles also default to self-host mode using the current worktree server URL and generated token from `.worktree.env`, so `pnpm dev:pair` comes up ready to talk to the local sync server. Hosted sync is not wired up yet, so non-self-host mode will not sync across browsers.
 
+If you want an automation-friendly browser owner instead of WXT opening Chrome itself, use:
+
+```bash
+pnpm dev:pair:pw
+pnpm dev:worktree:pw
+```
+
+These commands still run the normal WXT dev build, but they disable WXT's browser startup and launch Playwright-owned persistent Chromium profiles with the unpacked MV3 extension loaded from the current worktree output. That gives local automation a higher-fidelity control surface than CDP-reattaching to a browser WXT already opened, while keeping isolated profile dirs and worktree-safe ports/token injection. The commands print each profile's dashboard URL once the MV3 service worker comes up.
+
 If you need to confirm the token and URL being used, run:
 
 ```bash
@@ -165,7 +176,9 @@ The same setup also exposes project actions for:
 - `Start Server`
 - `Start Extension`
 - `Start Sync Pair`
+- `Start Sync Pair (Playwright)`
 - `Start Dev`
+- `Start Dev (Playwright)`
 - `Typecheck`
 
 ### VS Code tasks
@@ -178,10 +191,12 @@ The committed `.vscode/tasks.json` exposes the same workflow through tasks:
 - `Dev: Server`
 - `Dev: Extension`
 - `Dev: Pair`
+- `Dev: Pair (Playwright)`
 - `Dev: Both`
+- `Dev: Both (Playwright)`
 - `Typecheck`
 
-The committed `.vscode/launch.json` makes `Tabber: Launch Sync Pair` the default extension-oriented launch path in VS Code.
+The committed `.vscode/launch.json` also includes Playwright-backed launch entries for the pair and server+pair flows.
 
 ## License
 

@@ -44,13 +44,40 @@ async function writePersistedState(docName: string, state: Uint8Array): Promise<
 }
 
 const persistTimers = new Map<string, NodeJS.Timeout>();
+const persistWrites = new Map<string, Promise<void>>();
+const finalizingDocs = new Map<string, Promise<void>>();
+
+function enqueuePersistWrite(docName: string, state: Uint8Array): Promise<void> {
+  const previous = persistWrites.get(docName) ?? Promise.resolve();
+  const next = previous
+    .catch(() => undefined)
+    .then(() => writePersistedState(docName, state))
+    .finally(() => {
+      if (persistWrites.get(docName) === next) {
+        persistWrites.delete(docName);
+      }
+    });
+
+  persistWrites.set(docName, next);
+  return next;
+}
+
+async function flushPersistNow(doc: WSSharedDoc): Promise<void> {
+  const pending = persistTimers.get(doc.name);
+  if (pending) {
+    clearTimeout(pending);
+    persistTimers.delete(doc.name);
+  }
+
+  await enqueuePersistWrite(doc.name, Y.encodeStateAsUpdate(doc));
+}
 
 function schedulePersist(doc: WSSharedDoc): void {
   if (persistTimers.has(doc.name)) return;
 
   const timer = setTimeout(() => {
     persistTimers.delete(doc.name);
-    void writePersistedState(doc.name, Y.encodeStateAsUpdate(doc)).catch((err) => {
+    void enqueuePersistWrite(doc.name, Y.encodeStateAsUpdate(doc)).catch((err) => {
       console.error("[Tabber] Failed to persist Yjs doc:", doc.name, err);
     });
   }, PERSIST_DEBOUNCE_MS);
@@ -79,12 +106,7 @@ function closeConn(doc: WSSharedDoc, conn: any): void {
   }
 
   if (doc.conns.size === 0) {
-    docs.delete(doc.name);
-    const t = persistTimers.get(doc.name);
-    if (t) {
-      clearTimeout(t);
-      persistTimers.delete(doc.name);
-    }
+    finalizeDocIfIdle(doc);
   }
 
   try {
@@ -92,6 +114,11 @@ function closeConn(doc: WSSharedDoc, conn: any): void {
   } catch {
     // ignore
   }
+}
+
+function isSocketOpen(conn: any): boolean {
+  const openState = typeof conn?.OPEN === "number" ? conn.OPEN : 1;
+  return conn?.readyState === openState;
 }
 
 function updateHandler(update: Uint8Array, _origin: unknown, doc: WSSharedDoc): void {
@@ -145,9 +172,42 @@ export class WSSharedDoc extends Y.Doc {
 
 export const docs = new Map<string, WSSharedDoc>();
 
-export function getYDoc(docName: string, gc = true): WSSharedDoc {
+async function waitForDocFinalization(docName: string): Promise<void> {
+  const pending = finalizingDocs.get(docName);
+  if (!pending) return;
+  await pending;
+}
+
+function finalizeDocIfIdle(doc: WSSharedDoc): void {
+  if (doc.conns.size !== 0) return;
+  if (finalizingDocs.has(doc.name)) return;
+
+  const finalizePromise = flushPersistNow(doc)
+    .then(() => {
+      if (doc.conns.size === 0 && docs.get(doc.name) === doc) {
+        docs.delete(doc.name);
+      }
+    })
+    .catch((err) => {
+      console.error("[Tabber] Failed to flush Yjs doc on disconnect:", doc.name, err);
+    })
+    .finally(() => {
+      if (finalizingDocs.get(doc.name) === finalizePromise) {
+        finalizingDocs.delete(doc.name);
+      }
+    });
+
+  finalizingDocs.set(doc.name, finalizePromise);
+}
+
+export async function getYDoc(docName: string, gc = true): Promise<WSSharedDoc> {
   const existing = docs.get(docName);
   if (existing) return existing;
+
+  await waitForDocFinalization(docName);
+
+  const resumed = docs.get(docName);
+  if (resumed) return resumed;
 
   const doc = new WSSharedDoc(docName);
   doc.gc = gc;
@@ -192,10 +252,19 @@ function messageListener(conn: any, doc: WSSharedDoc, message: Uint8Array): void
   }
 }
 
-export function setupWSConnection(conn: any, docName: string, gc = true): void {
+export async function setupWSConnection(conn: any, docName: string, gc = true): Promise<void> {
   conn.binaryType = "arraybuffer";
+  let closedBeforeSetup = false;
+  const markClosedBeforeSetup = () => {
+    closedBeforeSetup = true;
+  };
+  conn.once?.("close", markClosedBeforeSetup);
 
-  const doc = getYDoc(docName, gc);
+  const doc = await getYDoc(docName, gc);
+  conn.off?.("close", markClosedBeforeSetup);
+  if (closedBeforeSetup || !isSocketOpen(conn)) {
+    return;
+  }
   doc.conns.set(conn, new Set());
 
   conn.on("message", (message: ArrayBuffer) => {
@@ -262,10 +331,20 @@ export async function getPersistedYjsUpdate(docName: string): Promise<Uint8Array
   }
 }
 
+export async function getLatestYjsUpdate(docName: string): Promise<Uint8Array | null> {
+  const active = docs.get(docName);
+  if (active) {
+    return Y.encodeStateAsUpdate(active);
+  }
+
+  await waitForDocFinalization(docName);
+
+  return getPersistedYjsUpdate(docName);
+}
+
 export function getYjsHealthStats(): { activeDocuments: number; connections: number } {
   const activeDocuments = docs.size;
   let connections = 0;
   for (const doc of docs.values()) connections += doc.conns.size;
   return { activeDocuments, connections };
 }
-

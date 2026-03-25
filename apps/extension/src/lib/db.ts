@@ -14,7 +14,14 @@ import {
 } from "@tabber/shared";
 import * as Y from "yjs";
 import Dexie, { type EntityTable } from "dexie";
-import { getRootDocHandle, getWorkspaceDocHandle } from "./yjs";
+import {
+  classifyTabberDocUpdateOrigin,
+  createLocalExplicitOrigin,
+  createLocalReconcileOrigin,
+  getRootDocHandle,
+  getWorkspaceDocHandle,
+} from "./yjs";
+import type { TabberDocUpdateCause } from "./yjs";
 import { broadcastDbInvalidated } from "./dbBroadcast";
 import { syncWindowFromTabGroup } from "./windowAutoUpdate";
 
@@ -22,16 +29,22 @@ type DbMaterializedMessage = {
   type: "tabber:db-materialized";
   scope: "root" | "workspace";
   workspaceId?: string;
+  cause?: TabberDocUpdateCause;
   at: number;
 };
 
-function notifyDbMaterialized(scope: DbMaterializedMessage["scope"], workspaceId?: string): void {
+function notifyDbMaterialized(
+  scope: DbMaterializedMessage["scope"],
+  workspaceId?: string,
+  cause?: TabberDocUpdateCause
+): void {
   try {
     void browser.runtime
       .sendMessage({
         type: "tabber:db-materialized",
         scope,
         workspaceId,
+        cause,
         at: Date.now(),
       } satisfies DbMaterializedMessage)
       .catch(() => undefined);
@@ -321,12 +334,53 @@ type YTabEntryRecord = Omit<TabEntry, "position"> & {
 
 const PHASE3_RESET_META_KEY = "phase3:yjsResetDone";
 
-let materializerStarted = false;
+const DEFAULT_UPDATE_CAUSE: TabberDocUpdateCause = {
+  source: "local-generic",
+  applyToLinkedWindows: false,
+};
+
+function createLocalRootMutationCause(reason: string): TabberDocUpdateCause {
+  return {
+    source: "local-generic",
+    applyToLinkedWindows: false,
+    reason,
+  };
+}
+
+let yjsStorageReadyPromise: Promise<void> | null = null;
+let materializerActive = false;
+let materializerActivationId = 0;
 let rootMaterializeTimer: number | undefined;
+let materializerSettleTimer: number | undefined;
+let pendingRootCause: TabberDocUpdateCause | null = null;
 const workspaceMaterializeTimers = new Map<string, number>();
+const pendingWorkspaceCauses = new Map<string, TabberDocUpdateCause>();
 const workspaceListenerCleanup = new Map<string, () => void>();
 let rootListenerCleanup: (() => void) | null = null;
 const groupWorkspaceCache = new Map<string, string>();
+
+function isMaterializerActivationCurrent(expectedActivationId: number): boolean {
+  return materializerActive && expectedActivationId === materializerActivationId;
+}
+
+function mergeUpdateCause(
+  current: TabberDocUpdateCause | null | undefined,
+  incoming: TabberDocUpdateCause | null | undefined
+): TabberDocUpdateCause {
+  const next = incoming ?? DEFAULT_UPDATE_CAUSE;
+  if (!current) return next;
+  if (current.applyToLinkedWindows && !next.applyToLinkedWindows) return current;
+  if (!current.applyToLinkedWindows && next.applyToLinkedWindows) return next;
+
+  const priority = (cause: TabberDocUpdateCause): number => {
+    if (cause.source === "remote") return 4;
+    if (cause.source === "local-explicit") return 3;
+    if (cause.source === "local-reconcile") return 2;
+    return 1;
+  };
+
+  return priority(next) >= priority(current) ? next : current;
+}
 
 async function ensurePhase3ResetOnce(): Promise<void> {
   // This implementation treats Phase 3 as a breaking rewrite: it clears the old
@@ -368,6 +422,13 @@ async function ensurePhase3ResetOnce(): Promise<void> {
       });
     }
   );
+}
+
+export async function ensureYjsStorageReady(): Promise<void> {
+  if (!yjsStorageReadyPromise) {
+    yjsStorageReadyPromise = ensurePhase3ResetOnce();
+  }
+  await yjsStorageReadyPromise;
 }
 
 function getRootWorkspaceMap(doc: Y.Doc): Y.Map<YWorkspaceRecord> {
@@ -471,7 +532,7 @@ async function findWorkspaceForTabEntryId(
   throw new Error(`Tab entry not found: ${tabEntryId}`);
 }
 
-async function materializeRootOnce(): Promise<void> {
+async function materializeRootOnce(cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE): Promise<void> {
   const root = await getRootDocHandle();
   const yWorkspaces = getRootWorkspaceMap(root.doc);
 
@@ -504,10 +565,10 @@ async function materializeRootOnce(): Promise<void> {
 
   // Ensure workspace docs are loaded and materialized.
   const workspaceIds = Array.from(yWorkspaces.keys());
-  await Promise.all(workspaceIds.map(async (workspaceId) => materializeWorkspaceOnce(workspaceId)));
+  await Promise.all(workspaceIds.map(async (workspaceId) => materializeWorkspaceOnce(workspaceId, cause)));
 
-  broadcastDbInvalidated({ scope: "root" });
-  notifyDbMaterialized("root");
+  broadcastDbInvalidated({ scope: "root", cause });
+  notifyDbMaterialized("root", undefined, cause);
 }
 
 async function cleanupLocalStateForDeletedGroups(groupIds: string[]): Promise<void> {
@@ -527,7 +588,10 @@ async function cleanupLocalStateForDeletedGroups(groupIds: string[]): Promise<vo
   });
 }
 
-async function materializeWorkspaceOnce(workspaceId: string): Promise<void> {
+async function materializeWorkspaceOnce(
+  workspaceId: string,
+  cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE
+): Promise<void> {
   const ws = await getWorkspaceDocHandle(workspaceId);
   const yGroups = getWorkspaceGroupsMap(ws.doc);
   const yTabs = getWorkspaceTabsMap(ws.doc);
@@ -619,45 +683,69 @@ async function materializeWorkspaceOnce(workspaceId: string): Promise<void> {
 
   await cleanupLocalStateForDeletedGroups(deletedGroupIds);
 
-  broadcastDbInvalidated({ scope: "workspace", workspaceId });
-  notifyDbMaterialized("workspace", workspaceId);
+  broadcastDbInvalidated({ scope: "workspace", workspaceId, cause });
+  notifyDbMaterialized("workspace", workspaceId, cause);
 }
 
-function scheduleMaterializeRoot(): void {
+function scheduleMaterializeRoot(cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE): void {
+  pendingRootCause = mergeUpdateCause(pendingRootCause, cause);
   if (rootMaterializeTimer !== undefined) return;
   rootMaterializeTimer = setTimeout(() => {
+    const nextCause = pendingRootCause ?? DEFAULT_UPDATE_CAUSE;
+    pendingRootCause = null;
     rootMaterializeTimer = undefined;
-    void materializeRootOnce().catch((err) => console.warn("[Tabber] Root materializer failed:", err));
+    void materializeRootOnce(nextCause).catch((err) => console.warn("[Tabber] Root materializer failed:", err));
   }, 50) as unknown as number;
 }
 
-function scheduleMaterializeWorkspace(workspaceId: string): void {
+function scheduleMaterializeWorkspace(
+  workspaceId: string,
+  cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE
+): void {
+  pendingWorkspaceCauses.set(
+    workspaceId,
+    mergeUpdateCause(pendingWorkspaceCauses.get(workspaceId), cause)
+  );
   if (workspaceMaterializeTimers.has(workspaceId)) return;
   const timer = setTimeout(() => {
+    const nextCause = pendingWorkspaceCauses.get(workspaceId) ?? DEFAULT_UPDATE_CAUSE;
+    pendingWorkspaceCauses.delete(workspaceId);
     workspaceMaterializeTimers.delete(workspaceId);
-    void materializeWorkspaceOnce(workspaceId).catch((err) =>
+    void materializeWorkspaceOnce(workspaceId, nextCause).catch((err) =>
       console.warn("[Tabber] Workspace materializer failed:", { workspaceId, err })
     );
   }, 50) as unknown as number;
   workspaceMaterializeTimers.set(workspaceId, timer);
 }
 
-async function ensureWorkspaceListenersMatchRoot(): Promise<void> {
+async function ensureWorkspaceListenersMatchRoot(
+  expectedActivationId: number = materializerActivationId
+): Promise<void> {
+  if (!isMaterializerActivationCurrent(expectedActivationId)) return;
   const root = await getRootDocHandle();
+  if (!isMaterializerActivationCurrent(expectedActivationId)) return;
   const workspaceIds = new Set(Array.from(getRootWorkspaceMap(root.doc).keys()));
 
   // Add listeners for new workspaces.
   for (const workspaceId of workspaceIds) {
+    if (!isMaterializerActivationCurrent(expectedActivationId)) return;
     if (workspaceListenerCleanup.has(workspaceId)) continue;
     const ws = await getWorkspaceDocHandle(workspaceId);
-    const onUpdate = () => scheduleMaterializeWorkspace(workspaceId);
+    if (!isMaterializerActivationCurrent(expectedActivationId)) return;
+    const onUpdate = (_update: Uint8Array, origin: unknown) =>
+      scheduleMaterializeWorkspace(workspaceId, classifyTabberDocUpdateOrigin(origin));
     ws.doc.on("update", onUpdate);
     workspaceListenerCleanup.set(workspaceId, () => ws.doc.off("update", onUpdate));
-    scheduleMaterializeWorkspace(workspaceId);
+    scheduleMaterializeWorkspace(workspaceId, {
+      source: "remote",
+      applyToLinkedWindows: true,
+      reason: "owner-activation",
+    });
   }
 
   // Remove listeners for deleted workspaces and clear their materialized tables.
   for (const [workspaceId, cleanup] of workspaceListenerCleanup.entries()) {
+    if (!isMaterializerActivationCurrent(expectedActivationId)) return;
     if (workspaceIds.has(workspaceId)) continue;
     cleanup();
     workspaceListenerCleanup.delete(workspaceId);
@@ -671,24 +759,83 @@ async function ensureWorkspaceListenersMatchRoot(): Promise<void> {
   }
 }
 
-export async function ensureYjsMaterializerStarted(): Promise<void> {
-  if (materializerStarted) return;
-  materializerStarted = true;
+async function startYjsMaterializer(): Promise<void> {
+  if (materializerActive) return;
+  materializerActive = true;
+  const activationId = ++materializerActivationId;
 
-  await ensurePhase3ResetOnce();
+  await ensureYjsStorageReady();
+  if (!materializerActive || activationId !== materializerActivationId) return;
 
   const root = await getRootDocHandle();
-  const onRootUpdate = () => {
-    scheduleMaterializeRoot();
-    void ensureWorkspaceListenersMatchRoot().catch((err) =>
+  if (!materializerActive || activationId !== materializerActivationId) return;
+  const onRootUpdate = (_update: Uint8Array, origin: unknown) => {
+    scheduleMaterializeRoot(classifyTabberDocUpdateOrigin(origin));
+    void ensureWorkspaceListenersMatchRoot(activationId).catch((err) =>
       console.warn("[Tabber] Failed to sync workspace listeners:", err)
     );
   };
   root.doc.on("update", onRootUpdate);
   rootListenerCleanup = () => root.doc.off("update", onRootUpdate);
 
-  await ensureWorkspaceListenersMatchRoot();
-  scheduleMaterializeRoot();
+  await ensureWorkspaceListenersMatchRoot(activationId);
+  if (!materializerActive || activationId !== materializerActivationId) {
+    rootListenerCleanup?.();
+    rootListenerCleanup = null;
+    return;
+  }
+  scheduleMaterializeRoot({
+    source: "remote",
+    applyToLinkedWindows: true,
+    reason: "owner-activation",
+  });
+
+  if (materializerSettleTimer !== undefined) clearTimeout(materializerSettleTimer);
+  materializerSettleTimer = setTimeout(() => {
+    materializerSettleTimer = undefined;
+    if (!materializerActive) return;
+    void ensureWorkspaceListenersMatchRoot(activationId).catch((err) =>
+      console.warn("[Tabber] Failed to re-sync workspace listeners after activation:", err)
+    );
+    scheduleMaterializeRoot({
+      source: "remote",
+      applyToLinkedWindows: true,
+      reason: "owner-activation-settle",
+    });
+  }, 1_000) as unknown as number;
+}
+
+function stopYjsMaterializer(): void {
+  materializerActive = false;
+  materializerActivationId += 1;
+  if (rootListenerCleanup) {
+    rootListenerCleanup();
+    rootListenerCleanup = null;
+  }
+  if (rootMaterializeTimer !== undefined) {
+    clearTimeout(rootMaterializeTimer);
+    rootMaterializeTimer = undefined;
+  }
+  if (materializerSettleTimer !== undefined) {
+    clearTimeout(materializerSettleTimer);
+    materializerSettleTimer = undefined;
+  }
+  pendingRootCause = null;
+
+  for (const timer of workspaceMaterializeTimers.values()) clearTimeout(timer);
+  workspaceMaterializeTimers.clear();
+  pendingWorkspaceCauses.clear();
+
+  for (const cleanup of workspaceListenerCleanup.values()) cleanup();
+  workspaceListenerCleanup.clear();
+}
+
+export async function setYjsMaterializerActive(active: boolean): Promise<void> {
+  if (active) {
+    await startYjsMaterializer();
+    return;
+  }
+  stopYjsMaterializer();
 }
 
 function isInternalUrl(url: string): boolean {
@@ -755,7 +902,7 @@ export async function createWorkspace(
     updatedAt: timestamp,
   };
 
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const root = await getRootDocHandle();
   const yWorkspaces = getRootWorkspaceMap(root.doc);
 
@@ -769,6 +916,8 @@ export async function createWorkspace(
   root.doc.transact(() => {
     yWorkspaces.set(workspace.id, workspace);
   });
+
+  await materializeRootOnce(createLocalRootMutationCause("workspace-create"));
   return workspace;
 }
 
@@ -785,7 +934,7 @@ export async function updateWorkspace(
   updates: Partial<Omit<WorkspaceRecord, "id" | "createdAt">>
 ): Promise<void> {
   const { now } = await import("@tabber/shared");
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const root = await getRootDocHandle();
   const yWorkspaces = getRootWorkspaceMap(root.doc);
   const existing = yWorkspaces.get(id);
@@ -794,10 +943,12 @@ export async function updateWorkspace(
   root.doc.transact(() => {
     yWorkspaces.set(id, { ...existing, ...updates, id, createdAt: existing.createdAt, updatedAt: now() });
   });
+
+  await materializeRootOnce(createLocalRootMutationCause("workspace-update"));
 }
 
 export async function deleteWorkspace(id: string): Promise<void> {
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
 
   const root = await getRootDocHandle();
   const yWorkspaces = getRootWorkspaceMap(root.doc);
@@ -817,6 +968,8 @@ export async function deleteWorkspace(id: string): Promise<void> {
   root.doc.transact(() => {
     yWorkspaces.delete(id);
   });
+
+  await materializeRootOnce(createLocalRootMutationCause("workspace-delete"));
 }
 
 // ============================================
@@ -831,7 +984,7 @@ export async function createTabGroup(
   const { generateId, now } = await import("@tabber/shared");
   const timestamp = now();
 
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const root = await getRootDocHandle();
   const yWorkspaces = getRootWorkspaceMap(root.doc);
   if (!yWorkspaces.has(workspaceId)) throw new Error(`Workspace not found: ${workspaceId}`);
@@ -884,7 +1037,7 @@ export async function updateTabGroup(
   updates: Partial<Omit<TabGroupRecord, "id" | "createdAt">>
 ): Promise<void> {
   const { now } = await import("@tabber/shared");
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const resolved = await findWorkspaceForGroupId(id);
   const yGroups = getWorkspaceGroupsMap(resolved.wsDoc);
   const existing = yGroups.get(id);
@@ -897,7 +1050,7 @@ export async function updateTabGroup(
 }
 
 export async function deleteTabGroup(id: string): Promise<void> {
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const resolved = await findWorkspaceForGroupId(id);
   const yGroups = getWorkspaceGroupsMap(resolved.wsDoc);
   const yTabs = getWorkspaceTabsMap(resolved.wsDoc);
@@ -932,7 +1085,7 @@ export async function createTabEntry(
   const { generateId, now } = await import("@tabber/shared");
   const timestamp = now();
 
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const resolved = await findWorkspaceForGroupId(groupId);
   const yTabs = getWorkspaceTabsMap(resolved.wsDoc);
   const yGroupTabsMap = getWorkspaceGroupTabsMap(resolved.wsDoc);
@@ -983,7 +1136,7 @@ export async function updateTabEntry(
   updates: Partial<Omit<TabEntry, "id" | "createdAt">>
 ): Promise<void> {
   const { now } = await import("@tabber/shared");
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const resolved = await findWorkspaceForTabEntryId(id);
   const yTabs = getWorkspaceTabsMap(resolved.wsDoc);
   const existing = yTabs.get(id);
@@ -996,7 +1149,7 @@ export async function updateTabEntry(
 }
 
 export async function deleteTabEntry(id: string): Promise<void> {
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const resolved = await findWorkspaceForTabEntryId(id);
   const yTabs = getWorkspaceTabsMap(resolved.wsDoc);
   const yGroupTabsMap = getWorkspaceGroupTabsMap(resolved.wsDoc);
@@ -1552,7 +1705,7 @@ export async function createEmptyLinkedTabGroupInNewWindow(params: {
 }
 
 export async function syncTabGroupFromWindow(browserWindowId: number, groupId: string): Promise<void> {
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const resolved = await findWorkspaceForGroupId(groupId);
   const group = resolved.group;
 
@@ -1721,7 +1874,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
       for (const tabEntryId of closedEntryIds) {
         yTabs.delete(tabEntryId);
       }
-    });
+    }, createLocalReconcileOrigin({ windowId: browserWindowId, groupId, reason: "sync-window" }));
   }
 
   // Local mapping cleanup.
@@ -1940,7 +2093,7 @@ export async function restoreTabGroupFromSnapshot(params: {
   const snapshot = await db.tabGroupSnapshots.get(params.snapshotId);
   if (!snapshot) throw new Error(`Snapshot not found: ${params.snapshotId}`);
 
-  await ensureYjsMaterializerStarted();
+  await ensureYjsStorageReady();
   const resolved = await findWorkspaceForGroupId(snapshot.groupId);
   const groupRecord = await getTabGroup(snapshot.groupId);
   const group = groupRecord ?? toTabGroupRecordFromYjs(resolved.wsDoc, resolved.group);
@@ -1984,7 +2137,7 @@ export async function restoreTabGroupFromSnapshot(params: {
       });
     }
     if (newIds.length > 0) order.insert(0, newIds);
-  });
+  }, createLocalExplicitOrigin({ groupId: restoredGroup.id, reason: "restore-tab-group-from-snapshot" }));
 
   // Restored tabs are not linked to existing browser tabs.
   await db.tabMappings.where("groupId").equals(restoredGroup.id).delete();
@@ -2010,8 +2163,3 @@ export async function getWorkspaceStats(workspaceId: string): Promise<{
 
   return { groupCount: groups.length, tabCount };
 }
-
-// Start the Yjs -> Dexie materializer in any context that imports the DB module.
-void ensureYjsMaterializerStarted().catch((err) =>
-  console.warn("[Tabber] Failed to start Yjs materializer:", err)
-);

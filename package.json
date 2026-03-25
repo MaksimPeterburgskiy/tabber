@@ -12,7 +12,9 @@
     "dev:server": "node ./scripts/worktree-env.mjs run-server",
     "dev:extension": "node ./scripts/worktree-env.mjs run-extension",
     "dev:pair": "node ./scripts/worktree-env.mjs run-pair",
+    "dev:pair:pw": "node ./scripts/worktree-env.mjs run-pair-pw",
     "dev:worktree": "node ./scripts/worktree-env.mjs run-dev",
+    "dev:worktree:pw": "node ./scripts/worktree-env.mjs run-dev-pw",
     "build": "turbo run build",
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
@@ -22,6 +24,7 @@
     "worktree:doctor": "node ./scripts/worktree-env.mjs doctor"
   },
   "devDependencies": {
+    "playwright": "^1.58.2",
     "turbo": "^2.7.3"
   }
 }

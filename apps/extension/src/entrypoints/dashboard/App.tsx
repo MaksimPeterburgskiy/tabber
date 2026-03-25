@@ -47,8 +47,10 @@ import {
     useWindowMapping,
     useWindowMappingByBrowserId,
 } from "@/lib";
+import { setYjsMaterializerActive } from "@/lib/db";
+import { startTabberSyncOwnerLease } from "@/lib/syncOwner";
 import { cn } from "@/lib/utils";
-import { setTabberSyncConfig, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
+import { setTabberSyncConfig, setTabberSyncOwnerActive, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
 import { SettingsPanel } from "./SettingsPanel";
 
 interface CurrentTab {
@@ -124,6 +126,7 @@ function AppContent() {
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
   const [pendingLinkConfirmation, setPendingLinkConfirmation] = useState<PendingLinkConfirmation | null>(null);
   const [linkingGroupId, setLinkingGroupId] = useState<string | null>(null);
+  const [syncConfigReady, setSyncConfigReady] = useState(false);
 
   const settings = useAppSettings();
   const workspaces = useWorkspaces();
@@ -132,18 +135,64 @@ function AppContent() {
   const saveSessionWorkspace = workspaces?.find((w) => w.id === saveSessionWorkspaceId);
   const windowMapping = useWindowMappingByBrowserId(currentWindowId ?? undefined);
   const linkedGroup = useTabGroup(windowMapping?.groupId);
+  const hasSettings = settings !== undefined;
+  const syncEnabled = settings?.selfHostMode ?? false;
+  const syncServerUrl = syncEnabled ? tabberWsSyncBaseUrlFromServerBaseUrl(settings?.selfHostServerUrl ?? "") : "";
+  const syncToken = settings?.selfHostAuthToken ?? "";
 
   // Keep this dashboard page connected after reloads. The background service worker is not persistent in MV3,
   // so we need to configure sync in UI contexts too.
   useEffect(() => {
-    if (!settings) return;
-    const serverUrl = settings.selfHostMode ? tabberWsSyncBaseUrlFromServerBaseUrl(settings.selfHostServerUrl) : "";
-    setTabberSyncConfig({
-      enabled: settings.selfHostMode && !!serverUrl,
-      serverUrl,
-      token: settings.selfHostAuthToken,
-    });
-  }, [settings]);
+    let cancelled = false;
+    if (!hasSettings) return;
+    setSyncConfigReady(false);
+    void setTabberSyncConfig({
+      enabled: syncEnabled && !!syncServerUrl,
+      serverUrl: syncServerUrl,
+      token: syncToken,
+    })
+      .catch((error) => {
+        console.warn("[Tabber] Failed to configure dashboard sync:", error);
+      })
+      .finally(() => {
+        if (!cancelled) setSyncConfigReady(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hasSettings, syncEnabled, syncServerUrl, syncToken]);
+
+  useEffect(() => {
+    if (!syncConfigReady) return;
+    let cancelled = false;
+    let stopLease: (() => Promise<void>) | null = null;
+
+    void startTabberSyncOwnerLease({
+      role: "dashboard",
+      onOwnershipChange: async (isOwner) => {
+        await setTabberSyncOwnerActive(isOwner);
+        await setYjsMaterializerActive(isOwner);
+      },
+    })
+      .then((controller) => {
+        if (cancelled) {
+          void controller.stop();
+          return;
+        }
+        stopLease = controller.stop;
+      })
+      .catch((error) => {
+        console.warn("[Tabber] Failed to start dashboard sync ownership:", error);
+      });
+
+    return () => {
+      cancelled = true;
+      if (stopLease) {
+        void stopLease();
+      }
+    };
+  }, [syncConfigReady]);
 
   useEffect(() => {
     loadCurrentTabs();

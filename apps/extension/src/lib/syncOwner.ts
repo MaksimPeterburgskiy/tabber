@@ -109,8 +109,8 @@ export async function startTabberSyncOwnerLease(
 
   async function emitOwnership(next: boolean): Promise<void> {
     if (isOwner === next) return;
-    isOwner = next;
     await params.onOwnershipChange(next);
+    isOwner = next;
   }
 
   function clearRenewTimer(): void {

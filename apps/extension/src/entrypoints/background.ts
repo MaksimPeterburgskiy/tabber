@@ -530,14 +530,17 @@ async function restoreBackgroundRuntimeState(): Promise<void> {
     if (retry.until <= now) ensurePinnedRetryState.delete(windowId);
   }
 
+  let prunedAutoUpdateRetryState = false;
   for (const [windowId, state] of autoUpdateRetryState.entries()) {
     if (state.notBefore <= now) {
       autoUpdateRetryState.delete(windowId);
+      prunedAutoUpdateRetryState = true;
       void requestAutoUpdate(windowId, state.groupId, `${state.reason}:restored-retry`).catch(() => undefined);
       continue;
     }
     scheduleAutoUpdateRetryTimer(windowId, state);
   }
+  if (prunedAutoUpdateRetryState) persistBackgroundRuntimeStateSoon();
 
   for (const [windowId, state] of reconcileStateByWindowId.entries()) {
     if (state.pending) scheduleReconcileTimer(windowId);

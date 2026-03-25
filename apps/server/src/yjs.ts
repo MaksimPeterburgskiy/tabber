@@ -116,6 +116,11 @@ function closeConn(doc: WSSharedDoc, conn: any): void {
   }
 }
 
+function isSocketOpen(conn: any): boolean {
+  const openState = typeof conn?.OPEN === "number" ? conn.OPEN : 1;
+  return conn?.readyState === openState;
+}
+
 function updateHandler(update: Uint8Array, _origin: unknown, doc: WSSharedDoc): void {
   const encoder = encoding.createEncoder();
   encoding.writeVarUint(encoder, messageSync);
@@ -249,8 +254,17 @@ function messageListener(conn: any, doc: WSSharedDoc, message: Uint8Array): void
 
 export async function setupWSConnection(conn: any, docName: string, gc = true): Promise<void> {
   conn.binaryType = "arraybuffer";
+  let closedBeforeSetup = false;
+  const markClosedBeforeSetup = () => {
+    closedBeforeSetup = true;
+  };
+  conn.once?.("close", markClosedBeforeSetup);
 
   const doc = await getYDoc(docName, gc);
+  conn.off?.("close", markClosedBeforeSetup);
+  if (closedBeforeSetup || !isSocketOpen(conn)) {
+    return;
+  }
   doc.conns.set(conn, new Set());
 
   conn.on("message", (message: ArrayBuffer) => {

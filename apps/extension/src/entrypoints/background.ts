@@ -670,6 +670,12 @@ function scheduleAutoUpdateRetry(windowId: number, groupId: string, reason: stri
 }
 
 function clearAutoUpdateRetryState(windowId: number): void {
+  const retryTimer = autoUpdateRetryTimers.get(windowId);
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    autoUpdateRetryTimers.delete(windowId);
+  }
+
   if (!autoUpdateRetryState.delete(windowId)) return;
   persistBackgroundRuntimeStateSoon();
 }

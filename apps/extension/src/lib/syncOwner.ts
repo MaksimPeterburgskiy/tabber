@@ -137,6 +137,7 @@ export async function startTabberSyncOwnerLease(
     if (stopped) return;
 
     const current = await readLease(storageArea);
+    if (stopped) return;
     const now = Date.now();
     const currentExpired = isLeaseExpired(current, now);
     const currentIsSelf = current?.ownerId === ownerId;
@@ -148,9 +149,23 @@ export async function startTabberSyncOwnerLease(
 
     if (currentIsSelf || currentExpired || canPreempt) {
       await writeLease(storageArea, ownerId, params.role);
+      if (stopped) {
+        await releaseIfOwned().catch(() => undefined);
+        return;
+      }
       const confirmed = await readLease(storageArea);
+      if (stopped) {
+        await releaseIfOwned().catch(() => undefined);
+        return;
+      }
       if (confirmed?.ownerId === ownerId) {
         await emitOwnership(true);
+        if (stopped) {
+          clearRenewTimer();
+          await releaseIfOwned().catch(() => undefined);
+          await emitOwnership(false).catch(() => undefined);
+          return;
+        }
         ensureRenewTimer();
         return;
       }

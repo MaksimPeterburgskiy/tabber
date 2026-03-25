@@ -44,6 +44,7 @@ async function writePersistedState(docName: string, state: Uint8Array): Promise<
 }
 
 const persistTimers = new Map<string, NodeJS.Timeout>();
+const finalizingDocs = new Map<string, Promise<void>>();
 
 async function flushPersistNow(doc: WSSharedDoc): Promise<void> {
   const pending = persistTimers.get(doc.name);
@@ -89,10 +90,7 @@ function closeConn(doc: WSSharedDoc, conn: any): void {
   }
 
   if (doc.conns.size === 0) {
-    docs.delete(doc.name);
-    void flushPersistNow(doc).catch((err) => {
-      console.error("[Tabber] Failed to flush Yjs doc on disconnect:", doc.name, err);
-    });
+    finalizeDocIfIdle(doc);
   }
 
   try {
@@ -153,9 +151,39 @@ export class WSSharedDoc extends Y.Doc {
 
 export const docs = new Map<string, WSSharedDoc>();
 
-export function getYDoc(docName: string, gc = true): WSSharedDoc {
+async function waitForDocFinalization(docName: string): Promise<void> {
+  const pending = finalizingDocs.get(docName);
+  if (!pending) return;
+  await pending;
+}
+
+function finalizeDocIfIdle(doc: WSSharedDoc): void {
+  if (doc.conns.size !== 0) return;
+  if (finalizingDocs.has(doc.name)) return;
+
+  docs.delete(doc.name);
+
+  const finalizePromise = flushPersistNow(doc)
+    .catch((err) => {
+      console.error("[Tabber] Failed to flush Yjs doc on disconnect:", doc.name, err);
+    })
+    .finally(() => {
+      if (finalizingDocs.get(doc.name) === finalizePromise) {
+        finalizingDocs.delete(doc.name);
+      }
+    });
+
+  finalizingDocs.set(doc.name, finalizePromise);
+}
+
+export async function getYDoc(docName: string, gc = true): Promise<WSSharedDoc> {
   const existing = docs.get(docName);
   if (existing) return existing;
+
+  await waitForDocFinalization(docName);
+
+  const resumed = docs.get(docName);
+  if (resumed) return resumed;
 
   const doc = new WSSharedDoc(docName);
   doc.gc = gc;
@@ -200,10 +228,10 @@ function messageListener(conn: any, doc: WSSharedDoc, message: Uint8Array): void
   }
 }
 
-export function setupWSConnection(conn: any, docName: string, gc = true): void {
+export async function setupWSConnection(conn: any, docName: string, gc = true): Promise<void> {
   conn.binaryType = "arraybuffer";
 
-  const doc = getYDoc(docName, gc);
+  const doc = await getYDoc(docName, gc);
   doc.conns.set(conn, new Set());
 
   conn.on("message", (message: ArrayBuffer) => {
@@ -275,6 +303,8 @@ export async function getLatestYjsUpdate(docName: string): Promise<Uint8Array | 
   if (active) {
     return Y.encodeStateAsUpdate(active);
   }
+
+  await waitForDocFinalization(docName);
 
   return getPersistedYjsUpdate(docName);
 }

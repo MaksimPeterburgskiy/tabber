@@ -13,7 +13,7 @@ import {
     IconTrash,
     IconWindowMaximize,
 } from "@tabler/icons-react";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
@@ -70,7 +70,7 @@ interface PendingLinkConfirmation {
 interface PendingDeleteConfirmation {
   title: string;
   message: string;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
 }
 
 interface AlertInfo {
@@ -538,7 +538,14 @@ function AppContent() {
               });
             }}
             onRequestDelete={(title, message, onConfirm) => {
-              setPendingDeleteConfirmation({ title, message, onConfirm });
+              setPendingDeleteConfirmation({
+                title,
+                message,
+                onConfirm: async () => {
+                  await onConfirm();
+                  setPendingDeleteConfirmation(null);
+                },
+              });
             }}
             onLinkGroup={handleLinkGroup}
           />
@@ -865,7 +872,7 @@ interface WorkspaceDetailPanelProps {
   onSaveSession: () => void;
   onOpenGroup: (group: TabGroupRecord) => void;
   onDeleteGroup: (group: TabGroupRecord) => void;
-  onRequestDelete: (title: string, message: string, onConfirm: () => void) => void;
+  onRequestDelete: (title: string, message: string, onConfirm: () => void | Promise<void>) => void;
   onLinkGroup: (group: TabGroupRecord) => void;
 }
 
@@ -885,6 +892,7 @@ function WorkspaceDetailPanel({
 }: WorkspaceDetailPanelProps) {
   const [isEditingWorkspaceName, setIsEditingWorkspaceName] = useState(false);
   const [workspaceNameDraft, setWorkspaceNameDraft] = useState(workspace.name);
+  const skipWorkspaceBlurCommitRef = useRef(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const appSettings = useAppSettings();
   const visits = useWorkspaceVisits({ workspaceId: workspace.id, query: historyQuery, limit: 30 });
@@ -892,6 +900,7 @@ function WorkspaceDetailPanel({
   useEffect(() => {
     setIsEditingWorkspaceName(false);
     setWorkspaceNameDraft(workspace.name);
+    skipWorkspaceBlurCommitRef.current = false;
   }, [workspace.id, workspace.name]);
 
   async function commitWorkspaceName() {
@@ -928,11 +937,18 @@ function WorkspaceDetailPanel({
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void commitWorkspaceName();
                     if (e.key === "Escape") {
+                      skipWorkspaceBlurCommitRef.current = true;
                       setIsEditingWorkspaceName(false);
                       setWorkspaceNameDraft(workspace.name);
                     }
                   }}
-                  onBlur={() => void commitWorkspaceName()}
+                  onBlur={() => {
+                    if (skipWorkspaceBlurCommitRef.current) {
+                      skipWorkspaceBlurCommitRef.current = false;
+                      return;
+                    }
+                    void commitWorkspaceName();
+                  }}
                 />
               ) : (
                 <h2 className="text-2xl font-bold text-foreground">{workspaceNameDraft}</h2>
@@ -1066,7 +1082,7 @@ interface TabGroupCardProps {
   isLinking: boolean;
   onOpen: () => void;
   onDelete: () => void;
-  onRequestDelete: (title: string, message: string, onConfirm: () => void) => void;
+  onRequestDelete: (title: string, message: string, onConfirm: () => void | Promise<void>) => void;
   onLink: () => void;
 }
 
@@ -1086,6 +1102,7 @@ function TabGroupCard({
   const [isSnapshotsExpanded, setIsSnapshotsExpanded] = useState(false);
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(group.name);
+  const skipNameBlurCommitRef = useRef(false);
   const snapshots = useTabGroupSnapshots(group.id, 10);
   const groupMapping = useWindowMapping(group.id);
 
@@ -1093,6 +1110,7 @@ function TabGroupCard({
     setIsSnapshotsExpanded(false);
     setIsEditingName(false);
     setNameDraft(group.name);
+    skipNameBlurCommitRef.current = false;
   }, [group.id, group.name]);
 
   useEffect(() => {
@@ -1146,11 +1164,18 @@ function TabGroupCard({
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void commitName();
                     if (e.key === "Escape") {
+                      skipNameBlurCommitRef.current = true;
                       setIsEditingName(false);
                       setNameDraft(group.name);
                     }
                   }}
-                  onBlur={() => void commitName()}
+                  onBlur={() => {
+                    if (skipNameBlurCommitRef.current) {
+                      skipNameBlurCommitRef.current = false;
+                      return;
+                    }
+                    void commitName();
+                  }}
                   onClick={(e) => e.stopPropagation()}
                 />
               ) : (

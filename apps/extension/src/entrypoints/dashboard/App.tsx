@@ -80,6 +80,8 @@ interface AlertInfo {
   message: string;
 }
 
+type ShowAlert = (info: AlertInfo) => void;
+
 // Error Boundary to catch React render errors
 class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -520,6 +522,7 @@ function AppContent() {
             currentTabs={currentTabs}
             currentWindowId={currentWindowId}
             workspace={saveSessionWorkspace}
+            onShowAlert={setAlertInfo}
             onBack={() => {
               setShowSaveSession(false);
               setSaveSessionWorkspaceId(null);
@@ -551,6 +554,7 @@ function AppContent() {
                 workspaceId: selectedWorkspace.id,
               });
             }}
+            onShowAlert={setAlertInfo}
             onSaveSession={async () => {
               setSaveSessionWorkspaceId(selectedWorkspace.id);
               await loadCurrentTabs();
@@ -612,9 +616,7 @@ function AppContent() {
       <ConfirmDeleteModal
         pending={pendingDeleteConfirmation}
         onCancel={() => setPendingDeleteConfirmation(null)}
-        onConfirm={() => {
-          pendingDeleteConfirmation?.onConfirm();
-        }}
+        onConfirm={() => pendingDeleteConfirmation?.onConfirm()}
       />
 
       <AlertModal
@@ -719,29 +721,38 @@ function ConfirmLinkModal(props: {
 function ConfirmDeleteModal(props: {
   pending: PendingDeleteConfirmation | null;
   onCancel: () => void;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
 }) {
   const { pending, onCancel, onConfirm } = props;
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  useEffect(() => {
+    if (!pending) {
+      setIsDeleting(false);
+    }
+  }, [pending]);
 
   useEffect(() => {
     if (!pending) return;
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !isDeleting) {
         onCancel();
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onCancel, pending]);
+  }, [isDeleting, onCancel, pending]);
 
   if (!pending) return null;
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150"
-      onClick={onCancel}
+      onClick={() => {
+        if (!isDeleting) onCancel();
+      }}
     >
       <div
         role="dialog"
@@ -762,11 +773,24 @@ function ConfirmDeleteModal(props: {
           </p>
         </div>
         <div className="flex justify-end gap-2 border-t border-border px-5 py-3">
-          <Button variant="ghost" size="sm" onClick={onCancel}>
+          <Button variant="ghost" size="sm" onClick={onCancel} disabled={isDeleting}>
             Cancel
           </Button>
-          <Button variant="destructive" size="sm" onClick={onConfirm}>
-            Delete
+          <Button
+            variant="destructive"
+            size="sm"
+            onClick={() => {
+              if (isDeleting) return;
+
+              setIsDeleting(true);
+              void Promise.resolve(onConfirm()).catch((error) => {
+                console.error("Failed to complete delete confirmation:", error);
+                setIsDeleting(false);
+              });
+            }}
+            disabled={isDeleting}
+          >
+            {isDeleting ? "Deleting..." : "Delete"}
           </Button>
         </div>
       </div>
@@ -913,6 +937,7 @@ interface WorkspaceDetailPanelProps {
   onDeleteGroup: (group: TabGroupRecord) => void;
   onRequestDelete: (title: string, message: string, onConfirm: () => void | Promise<void>) => void;
   onLinkGroup: (group: TabGroupRecord) => void;
+  onShowAlert: ShowAlert;
 }
 
 function WorkspaceDetailPanel({
@@ -928,6 +953,7 @@ function WorkspaceDetailPanel({
   onDeleteGroup,
   onRequestDelete,
   onLinkGroup,
+  onShowAlert,
 }: WorkspaceDetailPanelProps) {
   const [isEditingWorkspaceName, setIsEditingWorkspaceName] = useState(false);
   const [workspaceNameDraft, setWorkspaceNameDraft] = useState(workspace.name);
@@ -1053,6 +1079,7 @@ function WorkspaceDetailPanel({
                   onOpen={() => onOpenGroup(group)}
                   onDelete={() => onDeleteGroup(group)}
                   onRequestDelete={onRequestDelete}
+                  onShowAlert={onShowAlert}
                   onLink={() => onLinkGroup(group)}
                 />
               ))}
@@ -1123,6 +1150,7 @@ interface TabGroupCardProps {
   onDelete: () => void;
   onRequestDelete: (title: string, message: string, onConfirm: () => void | Promise<void>) => void;
   onLink: () => void;
+  onShowAlert: ShowAlert;
 }
 
 function TabGroupCard({
@@ -1135,6 +1163,7 @@ function TabGroupCard({
   onDelete,
   onRequestDelete,
   onLink,
+  onShowAlert,
 }: TabGroupCardProps) {
   const tabs = useTabEntries(group.id);
   const [isExpanded, setIsExpanded] = useState(true);
@@ -1394,7 +1423,10 @@ function TabGroupCard({
                                 e.preventDefault();
                                 e.stopPropagation();
                                 const restored = await restoreTabGroupFromSnapshot({ snapshotId: s.id });
-                                alert(`Restored snapshot into new tab group: ${restored.name}`);
+                                onShowAlert({
+                                  title: "Snapshot restored",
+                                  message: `Restored snapshot into new tab group: ${restored.name}`,
+                                });
                               }}
                             >
                               <IconRestore className="size-4" />
@@ -1468,6 +1500,7 @@ interface SaveSessionViewProps {
   currentTabs: CurrentTab[];
   currentWindowId: number;
   workspace: WorkspaceRecord;
+  onShowAlert: ShowAlert;
   onBack: () => void;
   onSaved: () => void;
 }
@@ -1476,6 +1509,7 @@ function SaveSessionView({
   currentTabs,
   currentWindowId,
   workspace,
+  onShowAlert,
   onBack,
   onSaved,
 }: SaveSessionViewProps) {
@@ -1503,7 +1537,10 @@ function SaveSessionView({
       onSaved();
     } catch (err) {
       console.error("Failed to save session:", err);
-      alert("Failed to save session. Please try again.");
+      onShowAlert({
+        title: "Failed to save session",
+        message: "Failed to save session. Please try again.",
+      });
     } finally {
       setIsSaving(false);
     }

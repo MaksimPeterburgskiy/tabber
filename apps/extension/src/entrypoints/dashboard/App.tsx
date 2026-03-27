@@ -13,7 +13,7 @@ import {
     IconTrash,
     IconWindowMaximize,
 } from "@tabler/icons-react";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
@@ -27,6 +27,8 @@ import {
     deleteTabGroupSnapshot,
     deleteTabGroup,
     deleteWorkspace,
+    getTabGroup,
+    getWindowMappingByBrowserId,
     getNextTabGroupName,
     applyTabGroupToWindow,
     openTabGroup,
@@ -34,6 +36,7 @@ import {
     restoreTabGroupFromSnapshot,
     saveCurrentWindow,
     updateWorkspace,
+    updateTabGroup,
     useTabEntries,
     useTabGroup,
     useTabGroups,
@@ -65,6 +68,19 @@ interface PendingLinkConfirmation {
   group: TabGroupRecord;
   existingTabCount: number;
 }
+
+interface PendingDeleteConfirmation {
+  title: string;
+  message: string;
+  onConfirm: () => void | Promise<void>;
+}
+
+interface AlertInfo {
+  title: string;
+  message: string;
+}
+
+type ShowAlert = (info: AlertInfo) => void;
 
 // Error Boundary to catch React render errors
 class ErrorBoundary extends React.Component<
@@ -122,9 +138,12 @@ function AppContent() {
   const [saveSessionWorkspaceId, setSaveSessionWorkspaceId] = useState<string | null>(null);
   const [currentTabs, setCurrentTabs] = useState<CurrentTab[]>([]);
   const [currentWindowId, setCurrentWindowId] = useState<number | null>(null);
+  const [hasLoadedCurrentWindow, setHasLoadedCurrentWindow] = useState(false);
   const [isCreatingWorkspace, setIsCreatingWorkspace] = useState(false);
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
   const [pendingLinkConfirmation, setPendingLinkConfirmation] = useState<PendingLinkConfirmation | null>(null);
+  const [pendingDeleteConfirmation, setPendingDeleteConfirmation] = useState<PendingDeleteConfirmation | null>(null);
+  const [alertInfo, setAlertInfo] = useState<AlertInfo | null>(null);
   const [linkingGroupId, setLinkingGroupId] = useState<string | null>(null);
   const [syncConfigReady, setSyncConfigReady] = useState(false);
 
@@ -135,6 +154,8 @@ function AppContent() {
   const saveSessionWorkspace = workspaces?.find((w) => w.id === saveSessionWorkspaceId);
   const windowMapping = useWindowMappingByBrowserId(currentWindowId ?? undefined);
   const linkedGroup = useTabGroup(windowMapping?.groupId);
+  const linkedWorkspaceId =
+    windowMapping?.isLinked && linkedGroup ? linkedGroup.workspaceId : undefined;
   const hasSettings = settings !== undefined;
   const syncEnabled = settings?.selfHostMode ?? false;
   const syncServerUrl = syncEnabled ? tabberWsSyncBaseUrlFromServerBaseUrl(settings?.selfHostServerUrl ?? "") : "";
@@ -198,12 +219,59 @@ function AppContent() {
     loadCurrentTabs();
   }, []);
 
-  // Auto-select first workspace when workspaces load and none selected
-  useEffect(() => {
-    if (workspaces && workspaces.length > 0 && !selectedWorkspaceId) {
-      setSelectedWorkspaceId(workspaces[0].id);
+  async function getPreferredWorkspaceId(availableWorkspaces: WorkspaceRecord[]): Promise<string | null> {
+    if (availableWorkspaces.length === 0) return null;
+
+    if (currentWindowId !== null) {
+      const mapping = await getWindowMappingByBrowserId(currentWindowId);
+      if (mapping?.isLinked) {
+        const group = await getTabGroup(mapping.groupId);
+        if (group && availableWorkspaces.some((workspace) => workspace.id === group.workspaceId)) {
+          return group.workspaceId;
+        }
+      }
     }
-  }, [workspaces, selectedWorkspaceId]);
+
+    return availableWorkspaces[0]?.id ?? null;
+  }
+
+  // Auto-select linked workspace (or first) when workspaces load and none selected
+  useEffect(() => {
+    if (!hasLoadedCurrentWindow) return;
+    if (!workspaces || workspaces.length === 0) return;
+    if (selectedWorkspaceId) return;
+
+    let cancelled = false;
+
+    void getPreferredWorkspaceId(workspaces).then((preferred) => {
+      if (!cancelled && preferred) {
+        setSelectedWorkspaceId(preferred);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentWindowId, hasLoadedCurrentWindow, selectedWorkspaceId, workspaces]);
+
+  // Fallback when selected workspace is removed
+  useEffect(() => {
+    if (!hasLoadedCurrentWindow) return;
+    if (!workspaces || workspaces.length === 0) return;
+    if (selectedWorkspaceId && workspaces.some((w) => w.id === selectedWorkspaceId)) return;
+
+    let cancelled = false;
+
+    void getPreferredWorkspaceId(workspaces).then((preferred) => {
+      if (!cancelled && preferred) {
+        setSelectedWorkspaceId(preferred);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentWindowId, hasLoadedCurrentWindow, selectedWorkspaceId, workspaces]);
 
   useEffect(() => {
     if (!showSaveSession) return;
@@ -237,11 +305,15 @@ function AppContent() {
   }
 
   async function loadCurrentTabs() {
-    const currentWindow = await browser.windows.getCurrent();
-    if (!currentWindow.id) return;
+    try {
+      const currentWindow = await browser.windows.getCurrent();
+      if (!currentWindow.id) return;
 
-    setCurrentWindowId(currentWindow.id);
-    setCurrentTabs(await getSyncableTabsForWindow(currentWindow.id));
+      setCurrentWindowId(currentWindow.id);
+      setCurrentTabs(await getSyncableTabsForWindow(currentWindow.id));
+    } finally {
+      setHasLoadedCurrentWindow(true);
+    }
   }
 
   async function confirmAndLinkGroup(group: TabGroupRecord) {
@@ -254,7 +326,10 @@ function AppContent() {
       setPendingLinkConfirmation(null);
     } catch (err) {
       console.error("Failed to link tab group into current window:", err);
-      alert("Failed to link this tab group into the current window. Please try again.");
+      setAlertInfo({
+        title: "Failed to link",
+        message: "Failed to link this tab group into the current window. Please try again.",
+      });
     } finally {
       setLinkingGroupId(null);
     }
@@ -288,13 +363,26 @@ function AppContent() {
   }
 
   async function handleDeleteWorkspace(ws: WorkspaceRecord) {
-    if (confirm(`Delete workspace "${ws.name}" and all its tab groups?`)) {
-      await deleteWorkspace(ws.id);
-      if (selectedWorkspaceId === ws.id) {
-        const remaining = workspaces?.filter((w) => w.id !== ws.id);
-        setSelectedWorkspaceId(remaining && remaining.length > 0 ? remaining[0].id : null);
-      }
-    }
+    setPendingDeleteConfirmation({
+      title: `Delete "${ws.name}"?`,
+      message: "This will permanently delete the workspace and all its tab groups.",
+      onConfirm: async () => {
+        await deleteWorkspace(ws.id);
+        if (selectedWorkspaceId === ws.id) {
+          const remaining = workspaces?.filter((w) => w.id !== ws.id);
+          if (remaining && remaining.length > 0) {
+            const fallback =
+              linkedWorkspaceId && remaining.some((w) => w.id === linkedWorkspaceId)
+                ? linkedWorkspaceId
+                : remaining[0].id;
+            setSelectedWorkspaceId(fallback);
+          } else {
+            setSelectedWorkspaceId(null);
+          }
+        }
+        setPendingDeleteConfirmation(null);
+      },
+    });
   }
 
   const isLinked = windowMapping?.isLinked === true && !!linkedGroup;
@@ -383,18 +471,25 @@ function AppContent() {
               <p className="text-xs text-muted-foreground/70">Create one to get started</p>
             </div>
           ) : (
-            workspaces.map((workspace) => (
-              <SidebarWorkspaceItem
-                key={workspace.id}
-                workspace={workspace}
-                isSelected={selectedWorkspaceId === workspace.id}
-                onSelect={() => {
-                  setActiveView("dashboard");
-                  setSelectedWorkspaceId(workspace.id);
-                }}
-                onDelete={() => handleDeleteWorkspace(workspace)}
-              />
-            ))
+            [...workspaces]
+              .sort((a, b) => {
+                if (a.id === linkedWorkspaceId) return -1;
+                if (b.id === linkedWorkspaceId) return 1;
+                return 0;
+              })
+              .map((workspace) => (
+                <SidebarWorkspaceItem
+                  key={workspace.id}
+                  workspace={workspace}
+                  isSelected={selectedWorkspaceId === workspace.id}
+                  isLinkedWorkspace={workspace.id === linkedWorkspaceId}
+                  onSelect={() => {
+                    setActiveView("dashboard");
+                    setSelectedWorkspaceId(workspace.id);
+                  }}
+                  onDelete={() => handleDeleteWorkspace(workspace)}
+                />
+              ))
           )}
         </nav>
 
@@ -427,6 +522,7 @@ function AppContent() {
             currentTabs={currentTabs}
             currentWindowId={currentWindowId}
             workspace={saveSessionWorkspace}
+            onShowAlert={setAlertInfo}
             onBack={() => {
               setShowSaveSession(false);
               setSaveSessionWorkspaceId(null);
@@ -458,6 +554,7 @@ function AppContent() {
                 workspaceId: selectedWorkspace.id,
               });
             }}
+            onShowAlert={setAlertInfo}
             onSaveSession={async () => {
               setSaveSessionWorkspaceId(selectedWorkspace.id);
               await loadCurrentTabs();
@@ -473,10 +570,25 @@ function AppContent() {
                 console.error("Failed to open group:", err);
               }
             }}
-            onDeleteGroup={async (group) => {
-              if (confirm(`Delete tab group "${group.name}"?`)) {
-                await deleteTabGroup(group.id);
-              }
+            onDeleteGroup={(group) => {
+              setPendingDeleteConfirmation({
+                title: `Delete "${group.name}"?`,
+                message: "This will permanently delete the tab group and all its tabs.",
+                onConfirm: async () => {
+                  await deleteTabGroup(group.id);
+                  setPendingDeleteConfirmation(null);
+                },
+              });
+            }}
+            onRequestDelete={(title, message, onConfirm) => {
+              setPendingDeleteConfirmation({
+                title,
+                message,
+                onConfirm: async () => {
+                  await onConfirm();
+                  setPendingDeleteConfirmation(null);
+                },
+              });
             }}
             onLinkGroup={handleLinkGroup}
           />
@@ -499,6 +611,17 @@ function AppContent() {
           setPendingLinkConfirmation(null);
         }}
         onConfirm={(group) => void confirmAndLinkGroup(group)}
+      />
+
+      <ConfirmDeleteModal
+        pending={pendingDeleteConfirmation}
+        onCancel={() => setPendingDeleteConfirmation(null)}
+        onConfirm={() => pendingDeleteConfirmation?.onConfirm()}
+      />
+
+      <AlertModal
+        info={alertInfo}
+        onDismiss={() => setAlertInfo(null)}
       />
     </div>
   );
@@ -592,12 +715,155 @@ function ConfirmLinkModal(props: {
 }
 
 // ============================================
+// Confirm Delete Modal
+// ============================================
+
+function ConfirmDeleteModal(props: {
+  pending: PendingDeleteConfirmation | null;
+  onCancel: () => void;
+  onConfirm: () => void | Promise<void>;
+}) {
+  const { pending, onCancel, onConfirm } = props;
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  useEffect(() => {
+    if (!pending) {
+      setIsDeleting(false);
+    }
+  }, [pending]);
+
+  useEffect(() => {
+    if (!pending) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !isDeleting) {
+        onCancel();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isDeleting, onCancel, pending]);
+
+  if (!pending) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150"
+      onClick={() => {
+        if (!isDeleting) onCancel();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-modal-title"
+        className="w-full max-w-sm rounded-xl border border-border bg-card shadow-xl animate-in zoom-in-95 fade-in duration-150"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <IconTrash className="size-5 text-destructive-foreground flex-shrink-0" />
+            <h2 id="delete-modal-title" className="text-base font-semibold text-foreground">
+              {pending.title}
+            </h2>
+          </div>
+          <p className="text-sm leading-relaxed text-muted-foreground">
+            {pending.message}
+          </p>
+        </div>
+        <div className="flex justify-end gap-2 border-t border-border px-5 py-3">
+          <Button variant="ghost" size="sm" onClick={onCancel} disabled={isDeleting}>
+            Cancel
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            onClick={() => {
+              if (isDeleting) return;
+
+              setIsDeleting(true);
+              void Promise.resolve(onConfirm()).catch((error) => {
+                console.error("Failed to complete delete confirmation:", error);
+                setIsDeleting(false);
+              });
+            }}
+            disabled={isDeleting}
+          >
+            {isDeleting ? "Deleting..." : "Delete"}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================
+// Alert Modal
+// ============================================
+
+function AlertModal(props: {
+  info: AlertInfo | null;
+  onDismiss: () => void;
+}) {
+  const { info, onDismiss } = props;
+
+  useEffect(() => {
+    if (!info) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onDismiss();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onDismiss, info]);
+
+  if (!info) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150"
+      onClick={onDismiss}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="alert-modal-title"
+        className="w-full max-w-sm rounded-xl border border-border bg-card shadow-xl animate-in zoom-in-95 fade-in duration-150"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <IconAlertTriangle className="size-5 text-amber-400 flex-shrink-0" />
+            <h2 id="alert-modal-title" className="text-base font-semibold text-foreground">
+              {info.title}
+            </h2>
+          </div>
+          <p className="text-sm leading-relaxed text-muted-foreground">
+            {info.message}
+          </p>
+        </div>
+        <div className="flex justify-end border-t border-border px-5 py-3">
+          <Button size="sm" onClick={onDismiss}>
+            OK
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================
 // Sidebar Workspace Item
 // ============================================
 
 interface SidebarWorkspaceItemProps {
   workspace: WorkspaceRecord;
   isSelected: boolean;
+  isLinkedWorkspace: boolean;
   onSelect: () => void;
   onDelete: () => void;
 }
@@ -605,6 +871,7 @@ interface SidebarWorkspaceItemProps {
 function SidebarWorkspaceItem({
   workspace,
   isSelected,
+  isLinkedWorkspace,
   onSelect,
   onDelete,
 }: SidebarWorkspaceItemProps) {
@@ -618,11 +885,18 @@ function SidebarWorkspaceItem({
       )}
       onClick={onSelect}
     >
-      <div
-        className="flex size-8 items-center justify-center rounded-md text-sm font-semibold text-primary-foreground flex-shrink-0"
-        style={{ backgroundColor: workspace.color || "hsl(var(--primary))" }}
-      >
-        {workspace.icon || workspace.name.charAt(0).toUpperCase()}
+      <div className="relative flex-shrink-0">
+        <div
+          className="flex size-8 items-center justify-center rounded-md text-sm font-semibold text-primary-foreground"
+          style={{ backgroundColor: workspace.color || "hsl(var(--primary))" }}
+        >
+          {workspace.icon || workspace.name.charAt(0).toUpperCase()}
+        </div>
+        {isLinkedWorkspace && (
+          <div className="absolute -bottom-0.5 -right-0.5 flex size-3.5 items-center justify-center rounded-full bg-emerald-500 ring-1 ring-sidebar">
+            <IconLink className="size-2 text-white" />
+          </div>
+        )}
       </div>
       <div className="flex-1 min-w-0">
         <p className="text-sm font-medium truncate">{workspace.name}</p>
@@ -661,7 +935,9 @@ interface WorkspaceDetailPanelProps {
   onSaveSession: () => void;
   onOpenGroup: (group: TabGroupRecord) => void;
   onDeleteGroup: (group: TabGroupRecord) => void;
+  onRequestDelete: (title: string, message: string, onConfirm: () => void | Promise<void>) => void;
   onLinkGroup: (group: TabGroupRecord) => void;
+  onShowAlert: ShowAlert;
 }
 
 function WorkspaceDetailPanel({
@@ -675,10 +951,13 @@ function WorkspaceDetailPanel({
   onSaveSession,
   onOpenGroup,
   onDeleteGroup,
+  onRequestDelete,
   onLinkGroup,
+  onShowAlert,
 }: WorkspaceDetailPanelProps) {
   const [isEditingWorkspaceName, setIsEditingWorkspaceName] = useState(false);
   const [workspaceNameDraft, setWorkspaceNameDraft] = useState(workspace.name);
+  const skipWorkspaceBlurCommitRef = useRef(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const appSettings = useAppSettings();
   const visits = useWorkspaceVisits({ workspaceId: workspace.id, query: historyQuery, limit: 30 });
@@ -686,6 +965,7 @@ function WorkspaceDetailPanel({
   useEffect(() => {
     setIsEditingWorkspaceName(false);
     setWorkspaceNameDraft(workspace.name);
+    skipWorkspaceBlurCommitRef.current = false;
   }, [workspace.id, workspace.name]);
 
   async function commitWorkspaceName() {
@@ -718,44 +998,28 @@ function WorkspaceDetailPanel({
                   value={workspaceNameDraft}
                   onChange={(e) => setWorkspaceNameDraft(e.target.value)}
                   autoFocus
-                  className="h-9 text-lg font-semibold max-w-sm"
+                  className="!text-2xl md:!text-2xl font-bold border-0 shadow-none h-auto p-0 py-0.5 px-1 -ml-1 focus-visible:ring-1 max-w-sm"
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void commitWorkspaceName();
                     if (e.key === "Escape") {
+                      skipWorkspaceBlurCommitRef.current = true;
                       setIsEditingWorkspaceName(false);
                       setWorkspaceNameDraft(workspace.name);
                     }
                   }}
+                  onBlur={() => {
+                    if (skipWorkspaceBlurCommitRef.current) {
+                      skipWorkspaceBlurCommitRef.current = false;
+                      return;
+                    }
+                    void commitWorkspaceName();
+                  }}
                 />
               ) : (
-                <h2 className="text-2xl font-bold text-foreground">{workspace.name}</h2>
+                <h2 className="text-2xl font-bold text-foreground">{workspaceNameDraft}</h2>
               )}
 
-              {isEditingWorkspaceName ? (
-                <div className="flex items-center gap-1">
-                  <Button
-                    size="sm"
-                    className="h-8"
-                    onClick={() => void commitWorkspaceName()}
-                    disabled={!workspaceNameDraft.trim()}
-                    title="Save name"
-                  >
-                    Save
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-8"
-                    onClick={() => {
-                      setIsEditingWorkspaceName(false);
-                      setWorkspaceNameDraft(workspace.name);
-                    }}
-                    title="Cancel"
-                  >
-                    Cancel
-                  </Button>
-                </div>
-              ) : (
+              {!isEditingWorkspaceName && (
                 <Button
                   variant="ghost"
                   size="icon-sm"
@@ -814,6 +1078,8 @@ function WorkspaceDetailPanel({
                   isLinking={linkingGroupId === group.id}
                   onOpen={() => onOpenGroup(group)}
                   onDelete={() => onDeleteGroup(group)}
+                  onRequestDelete={onRequestDelete}
+                  onShowAlert={onShowAlert}
                   onLink={() => onLinkGroup(group)}
                 />
               ))}
@@ -882,7 +1148,9 @@ interface TabGroupCardProps {
   isLinking: boolean;
   onOpen: () => void;
   onDelete: () => void;
+  onRequestDelete: (title: string, message: string, onConfirm: () => void | Promise<void>) => void;
   onLink: () => void;
+  onShowAlert: ShowAlert;
 }
 
 function TabGroupCard({
@@ -893,22 +1161,41 @@ function TabGroupCard({
   isLinking,
   onOpen,
   onDelete,
+  onRequestDelete,
   onLink,
+  onShowAlert,
 }: TabGroupCardProps) {
   const tabs = useTabEntries(group.id);
   const [isExpanded, setIsExpanded] = useState(true);
   const [isSnapshotsExpanded, setIsSnapshotsExpanded] = useState(false);
+  const [isEditingName, setIsEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState(group.name);
+  const skipNameBlurCommitRef = useRef(false);
   const snapshots = useTabGroupSnapshots(group.id, 10);
   const groupMapping = useWindowMapping(group.id);
 
   useEffect(() => {
     setIsSnapshotsExpanded(false);
-  }, [group.id]);
+    setIsEditingName(false);
+    setNameDraft(group.name);
+    skipNameBlurCommitRef.current = false;
+  }, [group.id, group.name]);
 
   useEffect(() => {
     if (isExpanded) return;
     setIsSnapshotsExpanded(false);
   }, [isExpanded]);
+
+  async function commitName() {
+    const nextName = nameDraft.trim();
+    if (!nextName) {
+      setIsEditingName(false);
+      setNameDraft(group.name);
+      return;
+    }
+    await updateTabGroup(group.id, { name: nextName });
+    setIsEditingName(false);
+  }
 
   const groupLinkedToAnotherWindow =
     groupMapping?.isLinked === true &&
@@ -927,32 +1214,78 @@ function TabGroupCard({
       )}
     >
       <div className="flex items-center gap-3 p-3">
-        <button
-          className="flex flex-1 items-center gap-3 text-left"
-          onClick={() => setIsExpanded(!isExpanded)}
-        >
-          <IconChevronRight className={cn("size-4 text-muted-foreground transition-transform", isExpanded && "rotate-90")} />
+        <div className="flex flex-1 items-center gap-3 min-w-0">
+          <button
+            className="flex-shrink-0"
+            onClick={() => setIsExpanded(!isExpanded)}
+          >
+            <IconChevronRight className={cn("size-4 text-muted-foreground transition-transform", isExpanded && "rotate-90")} />
+          </button>
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2">
-              <h3 className="font-medium truncate text-foreground">{group.name}</h3>
+              {isEditingName ? (
+                <Input
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  autoFocus
+                  className="!text-base md:!text-base font-medium border-0 shadow-none h-auto p-0 py-0.5 px-1 -ml-1 focus-visible:ring-1 max-w-xs"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void commitName();
+                    if (e.key === "Escape") {
+                      skipNameBlurCommitRef.current = true;
+                      setIsEditingName(false);
+                      setNameDraft(group.name);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (skipNameBlurCommitRef.current) {
+                      skipNameBlurCommitRef.current = false;
+                      return;
+                    }
+                    void commitName();
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                />
+              ) : (
+                <h3
+                  className="text-base font-medium truncate text-foreground cursor-pointer"
+                  onClick={() => setIsExpanded(!isExpanded)}
+                >
+                  {nameDraft}
+                </h3>
+              )}
+              {!isEditingName && (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsEditingName(true);
+                  }}
+                  title="Edit group name"
+                  className="h-6 w-6 flex-shrink-0"
+                >
+                  <IconPencil className="size-3" />
+                </Button>
+              )}
               {isLinkedToCurrentWindow ? (
-                <span className="text-xs px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                <span className="text-xs px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 flex-shrink-0">
                   Linked
                 </span>
               ) : groupLinkedToAnotherWindow ? (
-                <span className="text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                <span className="text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground flex-shrink-0">
                   Linked
                 </span>
               ) : null}
               {group.autoUpdate ? (
-                <span className="text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                <span className="text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground flex-shrink-0">
                   auto-update
                 </span>
               ) : null}
             </div>
             <p className="text-xs text-muted-foreground">{tabs?.length || 0} tabs</p>
           </div>
-        </button>
+        </div>
         <div className="flex gap-2">
           {isLinkedToCurrentWindow && currentWindowId !== null ? (
             <Button
@@ -1090,7 +1423,10 @@ function TabGroupCard({
                                 e.preventDefault();
                                 e.stopPropagation();
                                 const restored = await restoreTabGroupFromSnapshot({ snapshotId: s.id });
-                                alert(`Restored snapshot into new tab group: ${restored.name}`);
+                                onShowAlert({
+                                  title: "Snapshot restored",
+                                  message: `Restored snapshot into new tab group: ${restored.name}`,
+                                });
                               }}
                             >
                               <IconRestore className="size-4" />
@@ -1100,11 +1436,16 @@ function TabGroupCard({
                               variant="ghost"
                               size="icon-sm"
                               className="text-destructive hover:text-destructive"
-                              onClick={async (e) => {
+                              onClick={(e) => {
                                 e.preventDefault();
                                 e.stopPropagation();
-                                if (!confirm("Delete this snapshot?")) return;
-                                await deleteTabGroupSnapshot(s.id);
+                                onRequestDelete(
+                                  "Delete snapshot?",
+                                  `This will permanently delete the snapshot "${s.name}".`,
+                                  async () => {
+                                    await deleteTabGroupSnapshot(s.id);
+                                  }
+                                );
                               }}
                               title="Delete snapshot"
                             >
@@ -1159,6 +1500,7 @@ interface SaveSessionViewProps {
   currentTabs: CurrentTab[];
   currentWindowId: number;
   workspace: WorkspaceRecord;
+  onShowAlert: ShowAlert;
   onBack: () => void;
   onSaved: () => void;
 }
@@ -1167,6 +1509,7 @@ function SaveSessionView({
   currentTabs,
   currentWindowId,
   workspace,
+  onShowAlert,
   onBack,
   onSaved,
 }: SaveSessionViewProps) {
@@ -1194,7 +1537,10 @@ function SaveSessionView({
       onSaved();
     } catch (err) {
       console.error("Failed to save session:", err);
-      alert("Failed to save session. Please try again.");
+      onShowAlert({
+        title: "Failed to save session",
+        message: "Failed to save session. Please try again.",
+      });
     } finally {
       setIsSaving(false);
     }

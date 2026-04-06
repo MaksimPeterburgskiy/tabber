@@ -1,4 +1,5 @@
 // Core entity types for Tabber
+export * from "./diagnostics";
 
 export interface Workspace {
   id: string;
@@ -68,4 +69,3 @@ export interface TabGroupSnapshot {
 export type WorkspaceId = string;
 export type TabGroupId = string;
 export type TabEntryId = string;
-

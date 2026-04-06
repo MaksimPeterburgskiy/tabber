@@ -1,4 +1,6 @@
 import { db, getTabEntriesForGroup, getTabGroup } from "./db";
+import { recordExtensionDiagnostic } from "./diagnostics";
+import { planWindowApply } from "./windowApplyPlan";
 
 function getTabUrl(tab: Browser.tabs.Tab): string | undefined {
   const pendingUrl = (tab as { pendingUrl?: string }).pendingUrl;
@@ -73,15 +75,13 @@ async function updateTabBestEffort(tabId: number, update: TabUpdateProperties): 
  * windows converge on remote/Yjs updates.
  */
 export async function syncWindowFromTabGroup(browserWindowId: number, groupId: string): Promise<void> {
+  const startedAt = Date.now();
   const group = await getTabGroup(groupId);
   if (!group) throw new Error(`Tab group not found: ${groupId}`);
 
   const desiredEntries = await getTabEntriesForGroup(groupId);
-  const desiredEntryIdSet = new Set(desiredEntries.map((t) => t.id));
 
   const existingMappings = await db.tabMappings.where("groupId").equals(groupId).toArray();
-  const mappedTabIdByEntryId = new Map<string, number>();
-  for (const m of existingMappings) mappedTabIdByEntryId.set(m.tabEntryId, m.browserTabId);
 
   const initialTabs = await browser.tabs.query({ windowId: browserWindowId });
   const initialSyncableTabs = initialTabs
@@ -89,34 +89,24 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     .slice()
     .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 
-  const initialSyncableById = new Map<number, Browser.tabs.Tab>();
-  for (const t of initialSyncableTabs) initialSyncableById.set(t.id!, t);
+  const plan = planWindowApply({
+    groupId,
+    desiredEntries: desiredEntries.map((entry) => ({
+      id: entry.id,
+      url: entry.url,
+      pinned: entry.pinned,
+    })),
+    existingMappings,
+    initialSyncableTabs: initialSyncableTabs.map((tab) => ({
+      browserTabId: tab.id!,
+      url: getTabUrl(tab),
+      pinned: tab.pinned ?? false,
+    })),
+  });
 
-  const usedTabIds = new Set<number>();
-  const assignedTabIdByEntryId = new Map<string, number>();
+  const assignedTabIdByEntryId = new Map(plan.assignedTabIdByEntryId);
 
-  for (const entry of desiredEntries) {
-    const mappedTabId = mappedTabIdByEntryId.get(entry.id);
-    if (mappedTabId !== undefined && initialSyncableById.has(mappedTabId) && !usedTabIds.has(mappedTabId)) {
-      assignedTabIdByEntryId.set(entry.id, mappedTabId);
-      usedTabIds.add(mappedTabId);
-      continue;
-    }
-
-    const candidate = initialSyncableTabs.find((t) => {
-      const tabId = t.id;
-      if (tabId === undefined) return false;
-      if (usedTabIds.has(tabId)) return false;
-      const url = getTabUrl(t);
-      return url === entry.url;
-    });
-
-    if (candidate?.id !== undefined) {
-      assignedTabIdByEntryId.set(entry.id, candidate.id);
-      usedTabIds.add(candidate.id);
-      continue;
-    }
-
+  for (const entry of plan.createEntries) {
     const created = await browser.tabs.create({
       windowId: browserWindowId,
       url: entry.url,
@@ -124,15 +114,9 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     });
     if (created.id === undefined) continue;
     assignedTabIdByEntryId.set(entry.id, created.id);
-    usedTabIds.add(created.id);
   }
 
-  const desiredBrowserTabIds = new Set(Array.from(assignedTabIdByEntryId.values()));
-
-  const toRemove = initialSyncableTabs
-    .map((t) => t.id)
-    .filter((tabId): tabId is number => tabId !== undefined && !desiredBrowserTabIds.has(tabId));
-  await removeTabsBestEffort(toRemove);
+  await removeTabsBestEffort(plan.toRemoveTabIds);
 
   // Refresh after create/remove before pin/url/order operations.
   const afterCreateTabs = await browser.tabs.query({ windowId: browserWindowId });
@@ -171,8 +155,10 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     else unpinnedIds.push(tabId);
   }
 
-  await moveTabsBestEffort(pinnedIds, pinnedNonSyncableCount);
-  await moveTabsBestEffort(unpinnedIds, pinnedNonSyncableCount + pinnedIds.length);
+  if (!plan.noOp) {
+    await moveTabsBestEffort(pinnedIds, pinnedNonSyncableCount);
+    await moveTabsBestEffort(unpinnedIds, pinnedNonSyncableCount + pinnedIds.length);
+  }
 
   // Persist/repair local mappings for future incremental updates.
   const mappingPuts = desiredEntries
@@ -183,12 +169,30 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     })
     .filter((m): m is { tabEntryId: string; browserTabId: number; groupId: string } => m !== null);
 
-  const mappingDeletes = existingMappings
-    .filter((m) => !desiredEntryIdSet.has(m.tabEntryId))
-    .map((m) => m.tabEntryId);
+  const desiredEntryIdSet = new Set(desiredEntries.map((t) => t.id));
+  const mappingDeletes = existingMappings.filter((m) => !desiredEntryIdSet.has(m.tabEntryId)).map((m) => m.tabEntryId);
 
   await db.transaction("rw", db.tabMappings, async () => {
     if (mappingPuts.length > 0) await db.tabMappings.bulkPut(mappingPuts);
     if (mappingDeletes.length > 0) await db.tabMappings.bulkDelete(mappingDeletes);
+  });
+
+  await recordExtensionDiagnostic({
+    operation: "apply.sync-window",
+    status: "success",
+    durationMs: Date.now() - startedAt,
+    ids: {
+      windowId: browserWindowId,
+      groupId,
+      workspaceId: group.workspaceId,
+    },
+    counts: {
+      creates: plan.counts.creates,
+      removes: plan.counts.removes,
+      updates: plan.counts.updates,
+      moves: plan.noOp ? 0 : plan.counts.moves,
+      mappingRepairs: plan.counts.mappingRepairs,
+    },
+    noOp: plan.noOp,
   });
 }

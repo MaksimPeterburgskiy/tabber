@@ -1,0 +1,142 @@
+import type { TabberDiagnosticsEventFields, TabberDiagnosticsSnapshot } from "@tabber/shared";
+
+const DIAGNOSTICS_STORAGE_KEY = "tabber:diagnostics";
+const MAX_EVENTS = 400;
+const TEST_HOOKS_ENABLED = import.meta.env.VITE_TABBER_ENABLE_TEST_HOOKS === "1";
+
+type StorageAreaLike = Pick<Browser.storage.StorageArea, "get" | "set">;
+
+function getStorageArea(): StorageAreaLike {
+  const sessionArea = (browser.storage as unknown as {
+    session?: Browser.storage.StorageArea;
+  }).session;
+  return sessionArea ?? browser.storage.local;
+}
+
+function createEmptySnapshot(runId: string | null = null): TabberDiagnosticsSnapshot {
+  return {
+    enabled: TEST_HOOKS_ENABLED,
+    runId,
+    updatedAt: Date.now(),
+    droppedEvents: 0,
+    counters: {},
+    events: [],
+  };
+}
+
+let updateQueue: Promise<void> = Promise.resolve();
+
+async function readSnapshot(): Promise<TabberDiagnosticsSnapshot> {
+  if (!TEST_HOOKS_ENABLED) return createEmptySnapshot();
+
+  const storageArea = getStorageArea();
+  const raw = await storageArea.get(DIAGNOSTICS_STORAGE_KEY);
+  const value = raw[DIAGNOSTICS_STORAGE_KEY];
+
+  if (!value || typeof value !== "object") {
+    return createEmptySnapshot();
+  }
+
+  const snapshot = value as Partial<TabberDiagnosticsSnapshot>;
+  return {
+    enabled: TEST_HOOKS_ENABLED,
+    runId: typeof snapshot.runId === "string" ? snapshot.runId : null,
+    updatedAt: typeof snapshot.updatedAt === "number" ? snapshot.updatedAt : Date.now(),
+    droppedEvents: typeof snapshot.droppedEvents === "number" ? snapshot.droppedEvents : 0,
+    counters: snapshot.counters && typeof snapshot.counters === "object" ? snapshot.counters : {},
+    events: Array.isArray(snapshot.events) ? snapshot.events : [],
+  };
+}
+
+async function writeSnapshot(snapshot: TabberDiagnosticsSnapshot): Promise<void> {
+  if (!TEST_HOOKS_ENABLED) return;
+  const storageArea = getStorageArea();
+  await storageArea.set({
+    [DIAGNOSTICS_STORAGE_KEY]: {
+      ...snapshot,
+      enabled: true,
+      updatedAt: Date.now(),
+    } satisfies TabberDiagnosticsSnapshot,
+  });
+}
+
+function bumpCounter(counters: Record<string, number>, key: string): void {
+  counters[key] = (counters[key] ?? 0) + 1;
+}
+
+async function updateSnapshot(
+  updater: (snapshot: TabberDiagnosticsSnapshot) => TabberDiagnosticsSnapshot | Promise<TabberDiagnosticsSnapshot>
+): Promise<void> {
+  if (!TEST_HOOKS_ENABLED) return;
+
+  updateQueue = updateQueue
+    .catch(() => undefined)
+    .then(async () => {
+      const snapshot = await readSnapshot();
+      const next = await updater(snapshot);
+      await writeSnapshot(next);
+    });
+
+  await updateQueue;
+}
+
+export function areExtensionTestHooksEnabled(): boolean {
+  return TEST_HOOKS_ENABLED;
+}
+
+export async function startExtensionDiagnostics(runId: string): Promise<TabberDiagnosticsSnapshot> {
+  const snapshot = createEmptySnapshot(runId);
+  await writeSnapshot(snapshot);
+  return snapshot;
+}
+
+export async function resetExtensionDiagnostics(): Promise<TabberDiagnosticsSnapshot> {
+  const current = await readSnapshot();
+  const next = createEmptySnapshot(current.runId);
+  await writeSnapshot(next);
+  return next;
+}
+
+export async function recordExtensionDiagnostic(
+  event: Omit<TabberDiagnosticsEventFields, "component" | "runId" | "timestamp"> &
+    Partial<Pick<TabberDiagnosticsEventFields, "runId" | "timestamp">>
+): Promise<void> {
+  if (!TEST_HOOKS_ENABLED) return;
+
+  await updateSnapshot((snapshot) => {
+    const runId = event.runId ?? snapshot.runId ?? "extension-local";
+    const nextEvent: TabberDiagnosticsEventFields = {
+      ...event,
+      runId,
+      timestamp: event.timestamp ?? Date.now(),
+      component: "extension",
+    };
+
+    const events = snapshot.events.slice();
+    let droppedEvents = snapshot.droppedEvents;
+    if (events.length >= MAX_EVENTS) {
+      events.shift();
+      droppedEvents += 1;
+    }
+    events.push(nextEvent);
+
+    const counters = { ...snapshot.counters };
+    bumpCounter(counters, `${nextEvent.operation}:${nextEvent.status}`);
+    if (nextEvent.noOp) {
+      bumpCounter(counters, `${nextEvent.operation}:no-op`);
+    }
+
+    return {
+      enabled: true,
+      runId,
+      updatedAt: Date.now(),
+      droppedEvents,
+      counters,
+      events,
+    };
+  });
+}
+
+export async function exportExtensionDiagnostics(): Promise<TabberDiagnosticsSnapshot> {
+  return readSnapshot();
+}

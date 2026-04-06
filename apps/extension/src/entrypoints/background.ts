@@ -3,22 +3,40 @@
 
 import {
     createTabGroup,
+    createEmptyLinkedTabGroupInNewWindow,
+    exportExtensionStateSnapshotForTests,
     db,
     ensureSession,
+    getMaterializerDebugState,
     getAppSettings,
     getNextTabGroupName,
     getTabGroup,
     getWindowMappingByBrowserId,
     linkWindowToTabGroup,
     recordWorkspaceVisitForGroup,
+    resetExtensionLocalStateForTests,
+    seedWorkspaceFixtureForTests,
     setYjsMaterializerActive,
     syncTabGroupFromWindow,
     unlinkWindowByBrowserId,
+    waitForMaterializerIdleForTests,
 } from "@/lib/db";
 import { subscribeDbInvalidated } from "@/lib/dbBroadcast";
+import {
+  areExtensionTestHooksEnabled,
+  exportExtensionDiagnostics,
+  recordExtensionDiagnostic,
+  resetExtensionDiagnostics,
+  startExtensionDiagnostics,
+} from "@/lib/diagnostics";
 import { startTabberSyncOwnerLease } from "@/lib/syncOwner";
 import { syncWindowFromTabGroup } from "@/lib/windowAutoUpdate";
-import { setTabberSyncConfig, setTabberSyncOwnerActive, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
+import {
+  getTabberSyncDebugState,
+  setTabberSyncConfig,
+  setTabberSyncOwnerActive,
+  tabberWsSyncBaseUrlFromServerBaseUrl,
+} from "@/lib/yjs";
 
 const DASHBOARD_PATH = "/dashboard.html";
 const RECONCILE_DEBOUNCE_MS = 150;
@@ -26,6 +44,40 @@ const CONTEXT_MENU_OPEN_DASHBOARD_ID = "tabber-open-dashboard";
 const ENSURE_PINNED_ALARM_PREFIX = "tabber-ensure-pinned:";
 const ENSURE_PINNED_RETRY_WINDOW_MS = 10 * 60_000;
 const ENSURE_PINNED_ACTIVATION_THROTTLE_MS = 500;
+const TEST_IDLE_POLL_MS = 50;
+
+type TabberTestMessage =
+  | { type: "tabber:test:diagnostics:start"; runId: string }
+  | { type: "tabber:test:diagnostics:reset" }
+  | { type: "tabber:test:diagnostics:export" }
+  | { type: "tabber:test:fixture:reset-state" }
+  | {
+      type: "tabber:test:fixture:seed";
+      workspaceName: string;
+      groupCount: number;
+      tabsPerGroup: number;
+      pinnedEvery?: number;
+    }
+  | {
+      type: "tabber:test:fixture:create-linked-window";
+      workspaceId: string;
+      groupName?: string;
+    }
+  | {
+      type: "tabber:test:fixture:link-window";
+      groupId: string;
+    }
+  | {
+      type: "tabber:test:window:mutate";
+      windowId: number;
+      action: "add" | "navigate" | "pin" | "close" | "move";
+      tabIndex?: number;
+      url?: string;
+      targetIndex?: number;
+      pinned?: boolean;
+    }
+  | { type: "tabber:test:state:export" }
+  | { type: "tabber:test:idle:wait"; timeoutMs?: number };
 
 const ensurePinnedInWindowQueue = new Map<number, Promise<void>>();
 const dashboardTabIdByWindowId = new Map<number, number>();
@@ -37,6 +89,7 @@ interface EnsurePinnedRetryState {
 }
 
 const ensurePinnedRetryState = new Map<number, EnsurePinnedRetryState>();
+let backgroundOwnsSync = false;
 
 interface PersistedAutoUpdateRetryState {
   groupId: string;
@@ -607,6 +660,14 @@ function scheduleReconcileTimer(windowId: number): void {
   // If an auto-update apply pass is active, defer reconcile retries briefly to avoid busy-looping.
   if (autoUpdateActiveWindows.has(windowId)) {
     runAtMs = Math.max(runAtMs, nowMs + 100);
+    void recordExtensionDiagnostic({
+      operation: "reconcile.run",
+      status: "deferred",
+      ids: {
+        windowId,
+      },
+      cause: state.lastReason,
+    });
   }
 
   const delayMs = runAtMs - nowMs;
@@ -625,6 +686,14 @@ async function runReconcile(windowId: number): Promise<void> {
 
   // Don't reconcile mid-apply, and don't reconcile while we're intentionally ignoring apply-induced tab events.
   if (autoUpdateActiveWindows.has(windowId) || isReconcileSuppressedForWindow(windowId)) {
+    await recordExtensionDiagnostic({
+      operation: "reconcile.run",
+      status: autoUpdateActiveWindows.has(windowId) ? "deferred" : "suppressed",
+      ids: {
+        windowId,
+      },
+      cause: state.lastReason,
+    });
     scheduleReconcileTimer(windowId);
     return;
   }
@@ -670,6 +739,15 @@ function scheduleAutoUpdateRetry(windowId: number, groupId: string, reason: stri
   autoUpdateRetryState.set(windowId, state);
   persistBackgroundRuntimeStateSoon();
   scheduleAutoUpdateRetryTimer(windowId, state);
+  void recordExtensionDiagnostic({
+    operation: "auto-update.retry",
+    status: "scheduled",
+    ids: {
+      windowId,
+      groupId,
+    },
+    cause: reason,
+  });
 }
 
 function clearAutoUpdateRetryState(windowId: number): void {
@@ -693,6 +771,14 @@ function scheduleReconcile(windowId: number, reason: string): void {
   state.lastRequestedAtMs = Date.now();
   state.lastReason = reason;
   persistBackgroundRuntimeStateSoon();
+  void recordExtensionDiagnostic({
+    operation: "reconcile.schedule",
+    status: reconcileSuppressed ? "suppressed" : autoUpdateActive ? "deferred" : "scheduled",
+    ids: {
+      windowId,
+    },
+    cause: reason,
+  });
 
   if (
     reason === "tab-created" ||
@@ -716,9 +802,19 @@ async function requestAutoUpdate(windowId: number, groupId: string, reason: stri
 }
 
 async function applyGroupToLinkedWindow(windowId: number, groupId: string, reason: string): Promise<void> {
+  const startedAt = Date.now();
   await runExclusiveAutoUpdateForWindow(windowId, async () => {
     try {
       if (isAutoUpdateSuppressedForWindow(windowId)) {
+        await recordExtensionDiagnostic({
+          operation: "auto-update.apply",
+          status: "suppressed",
+          ids: {
+            windowId,
+            groupId,
+          },
+          cause: reason,
+        });
         scheduleAutoUpdateRetry(windowId, groupId, reason);
         return;
       }
@@ -737,6 +833,16 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
       autoUpdateActiveWindows.add(windowId);
       try {
         await syncWindowFromTabGroup(windowId, groupId);
+        await recordExtensionDiagnostic({
+          operation: "auto-update.apply",
+          status: "success",
+          durationMs: Date.now() - startedAt,
+          ids: {
+            windowId,
+            groupId,
+          },
+          cause: reason,
+        });
       } finally {
         autoUpdateActiveWindows.delete(windowId);
         // Ignore the immediate tab events caused by the apply pass.
@@ -765,6 +871,19 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
       }
 
       console.warn(`[Tabber] Auto-update failed (${reason}) for window ${windowId}:`, err);
+      await recordExtensionDiagnostic({
+        operation: "auto-update.apply",
+        status: "error",
+        durationMs: Date.now() - startedAt,
+        ids: {
+          windowId,
+          groupId,
+        },
+        cause: reason,
+        detail: {
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
     }
   });
 }
@@ -791,12 +910,23 @@ async function scheduleAutoUpdateForAllLinked(reason: string): Promise<void> {
 
 // If a window is linked, sync its tab group from the current window state.
 async function reconcileLinkedWindow(windowId: number, reason: string): Promise<void> {
+  const startedAt = Date.now();
   try {
     const mapping = await getWindowMappingByBrowserId(windowId);
     if (!mapping?.isLinked) return;
 
     console.debug(`[Tabber] Reconciling window ${windowId} (${reason}) -> group ${mapping.groupId}`);
     await syncTabGroupFromWindow(windowId, mapping.groupId);
+    await recordExtensionDiagnostic({
+      operation: "reconcile.run",
+      status: "success",
+      durationMs: Date.now() - startedAt,
+      ids: {
+        windowId,
+        groupId: mapping.groupId,
+      },
+      cause: reason,
+    });
   } catch (err) {
     if (err instanceof Error && err.message.startsWith("Tab group not found:")) {
       console.warn(
@@ -811,6 +941,18 @@ async function reconcileLinkedWindow(windowId: number, reason: string): Promise<
       return;
     }
     console.warn(`[Tabber] Reconcile failed (${reason}) for window ${windowId}:`, err);
+    await recordExtensionDiagnostic({
+      operation: "reconcile.run",
+      status: "error",
+      durationMs: Date.now() - startedAt,
+      ids: {
+        windowId,
+      },
+      cause: reason,
+      detail: {
+        message: err instanceof Error ? err.message : String(err),
+      },
+    });
   }
 }
 
@@ -824,13 +966,118 @@ async function initializeSessions(): Promise<void> {
 }
 
 async function setBackgroundSyncOwnership(isOwner: boolean): Promise<void> {
+  backgroundOwnsSync = isOwner;
   await setTabberSyncOwnerActive(isOwner);
   await setYjsMaterializerActive(isOwner);
+  await recordExtensionDiagnostic({
+    operation: "background.owner-handoff",
+    status: "success",
+    counts: {
+      owner: isOwner ? 1 : 0,
+    },
+  });
 }
 
 function shouldApplyMaterializedCause(cause: unknown): boolean {
   if (!cause || typeof cause !== "object") return false;
   return (cause as { applyToLinkedWindows?: unknown }).applyToLinkedWindows === true;
+}
+
+function getBackgroundIdleSnapshot(): {
+  ownerActive: boolean;
+  reconcilePending: number;
+  reconcileRunning: number;
+  autoUpdateActive: number;
+  autoUpdateRetries: number;
+  ensurePinnedQueued: number;
+  materializer: ReturnType<typeof getMaterializerDebugState>;
+  sync: ReturnType<typeof getTabberSyncDebugState>;
+} {
+  let reconcilePending = 0;
+  let reconcileRunning = 0;
+  for (const state of reconcileStateByWindowId.values()) {
+    if (state.pending || state.timerId !== undefined) reconcilePending += 1;
+    if (state.running) reconcileRunning += 1;
+  }
+
+  return {
+    ownerActive: backgroundOwnsSync,
+    reconcilePending,
+    reconcileRunning,
+    autoUpdateActive: autoUpdateActiveWindows.size,
+    autoUpdateRetries: autoUpdateRetryState.size,
+    ensurePinnedQueued: ensurePinnedInWindowQueue.size,
+    materializer: getMaterializerDebugState(),
+    sync: getTabberSyncDebugState(),
+  };
+}
+
+async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typeof getBackgroundIdleSnapshot>> {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    await waitForMaterializerIdleForTests(Math.min(timeoutMs, 1_000)).catch(() => undefined);
+    const snapshot = getBackgroundIdleSnapshot();
+    const isIdle =
+      snapshot.ownerActive &&
+      snapshot.reconcilePending === 0 &&
+      snapshot.reconcileRunning === 0 &&
+      snapshot.autoUpdateActive === 0 &&
+      snapshot.autoUpdateRetries === 0 &&
+      snapshot.ensurePinnedQueued === 0 &&
+      !snapshot.materializer.pendingRoot &&
+      snapshot.materializer.pendingWorkspaceIds.length === 0;
+
+    if (isIdle) return snapshot;
+    await new Promise((resolve) => setTimeout(resolve, TEST_IDLE_POLL_MS));
+  }
+
+  throw new Error("Timed out waiting for background idle");
+}
+
+async function mutateWindowForTest(message: Extract<TabberTestMessage, { type: "tabber:test:window:mutate" }>): Promise<void> {
+  const tabs = (await browser.tabs.query({ windowId: message.windowId }))
+    .filter((tab) => tab.id !== undefined && isSyncableUrl(tab.url))
+    .sort((left, right) => (left.index ?? 0) - (right.index ?? 0));
+
+  if (message.action === "add") {
+    await browser.tabs.create({
+      windowId: message.windowId,
+      url: message.url ?? "https://example.com/added",
+      active: false,
+    });
+    return;
+  }
+
+  const tab = tabs[Math.max(0, Math.min(message.tabIndex ?? 0, Math.max(tabs.length - 1, 0)))];
+  if (!tab?.id) {
+    throw new Error(`No syncable tab available in window ${message.windowId}`);
+  }
+
+  if (message.action === "navigate") {
+    await browser.tabs.update(tab.id, {
+      url: message.url ?? "https://example.com/navigated",
+    });
+    return;
+  }
+
+  if (message.action === "pin") {
+    await browser.tabs.update(tab.id, {
+      pinned: message.pinned ?? true,
+    });
+    return;
+  }
+
+  if (message.action === "close") {
+    await browser.tabs.remove(tab.id);
+    return;
+  }
+
+  if (message.action === "move") {
+    await browser.tabs.move(tab.id, {
+      index: message.targetIndex ?? 0,
+    });
+  }
 }
 
 // Register the "Open Dashboard" context menu entry on the extension action.
@@ -869,6 +1116,7 @@ export default defineBackground(() => {
   console.log("[Tabber] Background service worker started");
 
   void (async () => {
+    const startedAt = Date.now();
     const bootstrapSteps = [
       {
         label: "configure sync from settings",
@@ -885,11 +1133,22 @@ export default defineBackground(() => {
     ] as const;
 
     const results = await Promise.allSettled(bootstrapSteps.map((step) => step.promise));
+    const failedSteps = results.filter((result) => result.status === "rejected").length;
     for (let i = 0; i < results.length; i += 1) {
       const result = results[i];
       if (result.status === "fulfilled") continue;
       console.warn(`[Tabber] Failed to ${bootstrapSteps[i].label}:`, result.reason);
     }
+
+    await recordExtensionDiagnostic({
+      operation: "background.bootstrap",
+      status: failedSteps === 0 ? "success" : "error",
+      durationMs: Date.now() - startedAt,
+      counts: {
+        steps: bootstrapSteps.length,
+        failedSteps,
+      },
+    });
 
     await startTabberSyncOwnerLease({
       role: "background",
@@ -902,10 +1161,102 @@ export default defineBackground(() => {
   });
 
   // Keep sync configuration fresh when the dashboard updates settings.
-  browser.runtime.onMessage.addListener((message) => {
+  browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const msg = message as unknown;
     if (!msg || typeof msg !== "object") return;
     const type = (msg as { type?: unknown }).type;
+
+    if (areExtensionTestHooksEnabled() && typeof type === "string" && type.startsWith("tabber:test:")) {
+      const testMessage = msg as TabberTestMessage;
+
+      const respond = <T>(promise: Promise<T>) => {
+        void promise
+          .then((value) => sendResponse?.(value))
+          .catch((error) =>
+            sendResponse?.({
+              __tabberTestError: error instanceof Error ? error.message : String(error),
+            })
+          );
+        return true;
+      };
+
+      if (testMessage.type === "tabber:test:diagnostics:start") {
+        return respond(startExtensionDiagnostics(testMessage.runId));
+      }
+
+      if (testMessage.type === "tabber:test:diagnostics:reset") {
+        return respond(resetExtensionDiagnostics());
+      }
+
+      if (testMessage.type === "tabber:test:diagnostics:export") {
+        return respond(exportExtensionDiagnostics());
+      }
+
+      if (testMessage.type === "tabber:test:fixture:reset-state") {
+        return respond(
+          resetExtensionLocalStateForTests().then(async () => {
+            const localArea = browser.storage.local as Browser.storage.StorageArea & {
+              clear?: () => Promise<void>;
+            };
+            const sessionArea = (browser.storage as unknown as {
+              session?: Browser.storage.StorageArea & { clear?: () => Promise<void> };
+            }).session;
+            await localArea.clear?.();
+            await sessionArea?.clear?.();
+            return { ok: true };
+          })
+        );
+      }
+
+      if (testMessage.type === "tabber:test:fixture:seed") {
+        return respond(
+          seedWorkspaceFixtureForTests({
+            workspaceName: testMessage.workspaceName,
+            groupCount: testMessage.groupCount,
+            tabsPerGroup: testMessage.tabsPerGroup,
+            pinnedEvery: testMessage.pinnedEvery,
+          })
+        );
+      }
+
+      if (testMessage.type === "tabber:test:fixture:create-linked-window") {
+        return respond(
+          createEmptyLinkedTabGroupInNewWindow({
+            workspaceId: testMessage.workspaceId,
+            groupName: testMessage.groupName,
+          })
+        );
+      }
+
+      if (testMessage.type === "tabber:test:fixture:link-window") {
+        return respond(
+          browser.windows.create({ url: "about:blank", focused: false }).then(async (window) => {
+            const windowId = window?.id;
+            if (!windowId) throw new Error("Failed to create browser window");
+            await ensureSession(windowId);
+            await linkWindowToTabGroup(windowId, testMessage.groupId);
+            return { windowId, groupId: testMessage.groupId };
+          })
+        );
+      }
+
+      if (testMessage.type === "tabber:test:window:mutate") {
+        return respond(mutateWindowForTest(testMessage).then(() => ({ ok: true })));
+      }
+
+      if (testMessage.type === "tabber:test:state:export") {
+        return respond(
+          exportExtensionStateSnapshotForTests().then((state) => ({
+            ...state,
+            idle: getBackgroundIdleSnapshot(),
+          }))
+        );
+      }
+
+      if (testMessage.type === "tabber:test:idle:wait") {
+        return respond(waitForBackgroundIdle(testMessage.timeoutMs));
+      }
+    }
 
     if (type === "tabber:settings-updated") {
       return configureYjsSyncFromSettings()

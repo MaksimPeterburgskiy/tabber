@@ -1,8 +1,9 @@
 import type { FastifyInstance } from "fastify";
-import * as Y from "yjs";
 import { verifyToken } from "../auth";
 import { TABBER_YJS_ROOT_DOC_NAME, tabberWorkspaceDocName } from "@tabber/shared";
 import { getLatestYjsUpdate } from "../yjs";
+import { recordServerDiagnostic } from "../diagnostics";
+import { selectBootstrapUpdate } from "../bootstrap";
 
 interface BootstrapQuery {
   workspaceId?: string;
@@ -14,6 +15,8 @@ export async function bootstrapRoutes(fastify: FastifyInstance) {
   fastify.get<{ Querystring: BootstrapQuery }>(
     "/bootstrap",
     async (request, reply) => {
+      const startedAt = Date.now();
+
       // Verify auth token
       const token = request.headers.authorization?.replace("Bearer ", "");
       if (!verifyToken(token)) {
@@ -27,20 +30,30 @@ export async function bootstrapRoutes(fastify: FastifyInstance) {
         (workspaceId ? tabberWorkspaceDocName(workspaceId) : TABBER_YJS_ROOT_DOC_NAME);
 
       const latestUpdate = await getLatestYjsUpdate(resolvedDocName);
-      let update = latestUpdate;
+      const selection = selectBootstrapUpdate(latestUpdate, stateVectorBase64);
 
-      if (latestUpdate && stateVectorBase64) {
-        try {
-          const stateVector = new Uint8Array(Buffer.from(stateVectorBase64, "base64"));
-          update = Y.diffUpdate(latestUpdate, stateVector);
-        } catch {
-          update = latestUpdate;
-        }
-      }
+      recordServerDiagnostic({
+        operation: "bootstrap.respond",
+        status: "success",
+        durationMs: Date.now() - startedAt,
+        cause: selection.mode,
+        ids: {
+          docName: resolvedDocName,
+        },
+        bytes: {
+          full: selection.fullBytes,
+          returned: selection.returnedBytes,
+        },
+        counts: {
+          requestedDiff: selection.requestedDiff ? 1 : 0,
+          invalidStateVector: selection.invalidStateVector ? 1 : 0,
+        },
+        noOp: selection.mode === "empty",
+      });
 
       return {
         docName: resolvedDocName,
-        updateBase64: update ? Buffer.from(update).toString("base64") : null,
+        updateBase64: selection.update ? Buffer.from(selection.update).toString("base64") : null,
         serverTime: Date.now(),
       };
     }

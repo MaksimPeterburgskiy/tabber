@@ -35,6 +35,9 @@ pnpm-debug.log*
 
 # Test coverage
 coverage/
+artifacts/
+playwright-report/
+test-results/
 
 # Misc
 *.tgz

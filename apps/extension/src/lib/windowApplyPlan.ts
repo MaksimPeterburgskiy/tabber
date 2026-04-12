@@ -40,15 +40,23 @@ export function planWindowApply(params: {
   initialSyncableTabs: ApplyExistingTab[];
 }): WindowApplyPlan {
   const desiredEntryIdSet = new Set(params.desiredEntries.map((entry) => entry.id));
+  const existingMappingByEntryId = new Map<string, ApplyExistingMapping>();
   const mappedTabIdByEntryId = new Map<string, number>();
   for (const mapping of params.existingMappings) {
+    existingMappingByEntryId.set(mapping.tabEntryId, mapping);
     mappedTabIdByEntryId.set(mapping.tabEntryId, mapping.browserTabId);
   }
 
   const initialById = new Map<number, ApplyExistingTab>();
+  const initialTabIdsByUrl = new Map<string, number[]>();
   for (const tab of params.initialSyncableTabs) {
     initialById.set(tab.browserTabId, tab);
+    if (!tab.url) continue;
+    const tabIds = initialTabIdsByUrl.get(tab.url);
+    if (tabIds) tabIds.push(tab.browserTabId);
+    else initialTabIdsByUrl.set(tab.url, [tab.browserTabId]);
   }
+  const nextInitialTabIndexByUrl = new Map<string, number>();
 
   const usedTabIds = new Set<number>();
   const assignedTabIdByEntryId = new Map<string, number>();
@@ -62,12 +70,21 @@ export function planWindowApply(params: {
       continue;
     }
 
-    const candidate = params.initialSyncableTabs.find(
-      (tab) => !usedTabIds.has(tab.browserTabId) && tab.url === entry.url
-    );
-    if (candidate) {
-      assignedTabIdByEntryId.set(entry.id, candidate.browserTabId);
-      usedTabIds.add(candidate.browserTabId);
+    const candidateTabIds = initialTabIdsByUrl.get(entry.url);
+    let candidateTabId: number | undefined;
+    if (candidateTabIds) {
+      let candidateIndex = nextInitialTabIndexByUrl.get(entry.url) ?? 0;
+      while (candidateIndex < candidateTabIds.length && usedTabIds.has(candidateTabIds[candidateIndex]!)) {
+        candidateIndex += 1;
+      }
+      if (candidateIndex < candidateTabIds.length) {
+        candidateTabId = candidateTabIds[candidateIndex];
+        nextInitialTabIndexByUrl.set(entry.url, candidateIndex + 1);
+      }
+    }
+    if (candidateTabId !== undefined) {
+      assignedTabIdByEntryId.set(entry.id, candidateTabId);
+      usedTabIds.add(candidateTabId);
       continue;
     }
 
@@ -111,7 +128,7 @@ export function planWindowApply(params: {
     .map((entry) => {
       const browserTabId = assignedTabIdByEntryId.get(entry.id);
       if (browserTabId === undefined) return null;
-      const existing = params.existingMappings.find((mapping) => mapping.tabEntryId === entry.id);
+      const existing = existingMappingByEntryId.get(entry.id);
       if (existing?.browserTabId === browserTabId) return null;
       return {
         tabEntryId: entry.id,
@@ -127,8 +144,9 @@ export function planWindowApply(params: {
 
   const pinnedEntryCount = params.desiredEntries.filter((entry) => entry.pinned).length;
   const unpinnedEntryCount = params.desiredEntries.length - pinnedEntryCount;
+  const hasPinnedStateChanges = updates.some((update) => update.pinned !== undefined);
   const moveCount =
-    createEntries.length > 0 || toRemoveTabIds.length > 0 || updates.length > 0 || !orderUnchanged
+    createEntries.length > 0 || toRemoveTabIds.length > 0 || hasPinnedStateChanges || !orderUnchanged
       ? (pinnedEntryCount > 0 ? 1 : 0) + (unpinnedEntryCount > 0 ? 1 : 0)
       : 0;
 

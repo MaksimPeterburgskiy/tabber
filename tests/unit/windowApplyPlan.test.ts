@@ -37,6 +37,19 @@ describe("planWindowApply", () => {
     expect(plan.counts.moves).toBe(1);
   });
 
+  it("does not count move work for url-only updates", () => {
+    const plan = planWindowApply({
+      groupId: "group-1",
+      desiredEntries: [{ id: "entry-a", url: "https://example.com/a-next", pinned: false }],
+      existingMappings: [{ tabEntryId: "entry-a", browserTabId: 1, groupId: "group-1" }],
+      initialSyncableTabs: [{ browserTabId: 1, url: "https://example.com/a", pinned: false }],
+    });
+
+    expect(plan.noOp).toBe(false);
+    expect(plan.counts.updates).toBe(1);
+    expect(plan.counts.moves).toBe(0);
+  });
+
   it("repairs reused mappings with the caller group id", () => {
     const plan = planWindowApply({
       groupId: "group-1",

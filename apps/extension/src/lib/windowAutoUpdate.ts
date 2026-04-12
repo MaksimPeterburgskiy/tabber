@@ -155,7 +155,7 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     else unpinnedIds.push(tabId);
   }
 
-  if (!plan.noOp) {
+  if (plan.counts.moves > 0) {
     await moveTabsBestEffort(pinnedIds, pinnedNonSyncableCount);
     await moveTabsBestEffort(unpinnedIds, pinnedNonSyncableCount + pinnedIds.length);
   }
@@ -190,7 +190,7 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
       creates: plan.counts.creates,
       removes: plan.counts.removes,
       updates: plan.counts.updates,
-      moves: plan.noOp ? 0 : plan.counts.moves,
+      moves: plan.counts.moves,
       mappingRepairs: plan.counts.mappingRepairs,
     },
     noOp: plan.noOp,

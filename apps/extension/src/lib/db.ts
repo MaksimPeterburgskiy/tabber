@@ -2214,6 +2214,7 @@ export function getMaterializerDebugState(): {
   active: boolean;
   activationId: number;
   pendingRoot: boolean;
+  pendingSettle: boolean;
   pendingWorkspaceIds: string[];
   runningRoot: boolean;
   runningWorkspaceIds: string[];
@@ -2223,6 +2224,7 @@ export function getMaterializerDebugState(): {
     active: materializerActive,
     activationId: materializerActivationId,
     pendingRoot: rootMaterializeTimer !== undefined,
+    pendingSettle: materializerSettleTimer !== undefined,
     pendingWorkspaceIds: Array.from(workspaceMaterializeTimers.keys()),
     runningRoot: rootMaterializeRunningCount > 0,
     runningWorkspaceIds: Array.from(workspaceMaterializeRunningCounts.keys()),
@@ -2236,6 +2238,7 @@ export async function waitForMaterializerIdleForTests(timeoutMs = 10_000): Promi
   while (Date.now() < deadline) {
     if (
       rootMaterializeTimer === undefined &&
+      materializerSettleTimer === undefined &&
       workspaceMaterializeTimers.size === 0 &&
       rootMaterializeRunningCount === 0 &&
       workspaceMaterializeRunningCounts.size === 0

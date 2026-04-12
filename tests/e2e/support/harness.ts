@@ -1,7 +1,7 @@
 import type { BrowserContext, Page, Worker } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 
 const ROOT_DIR = process.cwd();
 
@@ -34,6 +34,65 @@ type Phase4bHarness = {
 
 function sanitize(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+function tryListPortPids(port: number): number[] {
+  try {
+    const output = execFileSync("lsof", ["-ti", `tcp:${port}`], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return output
+      .split(/\s+/)
+      .map((value) => Number.parseInt(value, 10))
+      .filter((value) => Number.isInteger(value) && value > 0);
+  } catch {
+    return [];
+  }
+}
+
+async function ensurePortsReleased(ports: number[], timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+
+  for (const port of ports) {
+    const pids = tryListPortPids(port);
+    for (const pid of pids) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  while (Date.now() < deadline) {
+    const busyPorts = ports.filter((port) => tryListPortPids(port).length > 0);
+    if (busyPorts.length === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  for (const port of ports) {
+    const pids = tryListPortPids(port);
+    for (const pid of pids) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const finalDeadline = Date.now() + timeoutMs;
+  while (Date.now() < finalDeadline) {
+    const busyPorts = ports.filter((port) => tryListPortPids(port).length > 0);
+    if (busyPorts.length === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  const busyPorts = ports.filter((port) => tryListPortPids(port).length > 0);
+  if (busyPorts.length > 0) {
+    throw new Error(`Timed out waiting for ports to clear: ${busyPorts.join(", ")}`);
+  }
 }
 
 function spawnManaged(
@@ -151,6 +210,47 @@ async function openDashboardPage(context: BrowserContext, extensionId: string): 
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/dashboard.html`);
   await page.waitForLoadState("domcontentloaded");
+  await page.waitForFunction(
+    () =>
+      typeof (globalThis as typeof globalThis & {
+        chrome?: { runtime?: { sendMessage?: unknown; lastError?: { message?: string } } };
+      }).chrome?.runtime?.sendMessage === "function",
+    undefined,
+    { timeout: 15_000 }
+  );
+  await page.evaluate(() => {
+    (
+      globalThis as typeof globalThis & {
+        __tabberTestSendMessage?: (message: unknown) => Promise<unknown>;
+      }
+    ).__tabberTestSendMessage = (message: unknown) =>
+      new Promise((resolve, reject) => {
+        (
+          globalThis as typeof globalThis & {
+            chrome: {
+              runtime: {
+                lastError?: { message?: string };
+                sendMessage: (
+                  payload: unknown,
+                  callback?: (response: unknown) => void
+                ) => void;
+              };
+            };
+          }
+        ).chrome.runtime.sendMessage(message, (response: unknown) => {
+          const runtimeError = (
+            globalThis as typeof globalThis & {
+              chrome: { runtime: { lastError?: { message?: string } } };
+            }
+          ).chrome.runtime.lastError;
+          if (runtimeError) {
+            reject(new Error(runtimeError.message ?? "chrome.runtime.sendMessage failed"));
+            return;
+          }
+          resolve(response);
+        });
+      });
+  });
   return page;
 }
 
@@ -239,6 +339,10 @@ export async function startHarness(): Promise<Phase4bHarness & { close: () => Pr
       VITE_TABBER_ENABLE_TEST_HOOKS: "1",
     },
   });
+
+  await ensurePortsReleased([pairPlan.info.serverPort, pairPlan.primary.port, pairPlan.secondary.port]);
+  fs.rmSync(pairPlan.primary.buildDir, { recursive: true, force: true });
+  fs.rmSync(pairPlan.secondary.buildDir, { recursive: true, force: true });
 
   const processes: ManagedProcess[] = [];
   const serverProcess = spawnManaged(

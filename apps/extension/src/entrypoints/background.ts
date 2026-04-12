@@ -1044,6 +1044,7 @@ async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typ
       snapshot.autoUpdateRetries === 0 &&
       snapshot.ensurePinnedQueued === 0 &&
       !snapshot.materializer.pendingRoot &&
+      !snapshot.materializer.pendingSettle &&
       snapshot.materializer.pendingWorkspaceIds.length === 0 &&
       !snapshot.materializer.runningRoot &&
       snapshot.materializer.runningWorkspaceIds.length === 0 &&

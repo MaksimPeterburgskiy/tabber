@@ -33,36 +33,36 @@ export interface TabberDiagnosticsSnapshot {
   events: TabberDiagnosticsEventFields[];
 }
 
-export interface TabberPhase4BThresholds {
+export interface TabberSyncBaselineThresholds {
   localReconcileP95Ms?: number;
   convergenceP95Ms?: number;
   reconnectVisibleMs?: number;
   maxApplyPassesPerRemoteChange?: number;
 }
 
-export interface TabberPhase4BScenarioDefinition {
+export interface TabberSyncBaselineScenarioDefinition {
   name: string;
   description: string;
   tags: string[];
-  thresholds?: TabberPhase4BThresholds;
+  thresholds?: TabberSyncBaselineThresholds;
 }
 
-export interface TabberPhase4BScenarioArtifact {
+export interface TabberSyncBaselineScenarioArtifact {
   name: string;
   startedAt: number;
   finishedAt: number;
   status: "passed" | "failed";
-  thresholds?: TabberPhase4BThresholds;
+  thresholds?: TabberSyncBaselineThresholds;
   metrics: Record<string, number>;
   notes?: string[];
 }
 
-export interface TabberPhase4BRunArtifact {
+export interface TabberSyncBaselineRunArtifact {
   schemaVersion: 1;
   runId: string;
   recordedAt: number;
   worktreeName: string;
-  scenario: TabberPhase4BScenarioArtifact;
+  scenario: TabberSyncBaselineScenarioArtifact;
   extension: Record<string, TabberDiagnosticsSnapshot>;
   server?: TabberDiagnosticsSnapshot;
 }

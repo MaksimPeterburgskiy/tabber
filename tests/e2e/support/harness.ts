@@ -97,6 +97,40 @@ function stopManaged(processes: ManagedProcess[]): void {
   }
 }
 
+async function stopManagedAndWait(processes: ManagedProcess[], timeoutMs = 5_000): Promise<void> {
+  stopManaged(processes);
+
+  await Promise.all(
+    processes.map(
+      (record) =>
+        new Promise<void>((resolve) => {
+          if (record.child.exitCode !== null || record.child.signalCode !== null) {
+            resolve();
+            return;
+          }
+
+          const timer = setTimeout(() => {
+            try {
+              if (record.useProcessGroup && record.child.pid) {
+                process.kill(-record.child.pid, "SIGKILL");
+              } else {
+                record.child.kill("SIGKILL");
+              }
+            } catch {
+              // ignore
+            }
+            resolve();
+          }, timeoutMs);
+
+          record.child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        })
+    )
+  );
+}
+
 function formatManagedProcess(record: ManagedProcess): string {
   return `${record.label}\nstdout:\n${record.stdout.join("")}\nstderr:\n${record.stderr.join("")}`;
 }
@@ -187,10 +221,10 @@ async function createBrowser(buildDir: string, profileDir: string, label: string
   };
 }
 
-export async function startHarness(): Promise<Phase4bHarness & { close: () => void }> {
+export async function startHarness(): Promise<Phase4bHarness & { close: () => Promise<void> }> {
   const runtime = await import("../../../scripts/worktree-runtime.mjs");
-  const runId = `phase4b-${Date.now()}`;
-  const runtimeDir = path.join(ROOT_DIR, "artifacts", "phase4b", "runtime", runId);
+  const runId = `sync-baselines-${Date.now()}`;
+  const runtimeDir = path.join(ROOT_DIR, "artifacts", "sync-baselines", "runtime", runId);
   const serverDataDir = path.join(runtimeDir, "server-data");
   fs.rmSync(runtimeDir, { recursive: true, force: true });
   fs.mkdirSync(runtimeDir, { recursive: true });
@@ -252,7 +286,7 @@ export async function startHarness(): Promise<Phase4bHarness & { close: () => vo
       secondaryProcess
     );
   } catch (error) {
-    stopManaged(processes.reverse());
+    await stopManagedAndWait([...processes].reverse());
     const logs = processes
       .slice()
       .reverse()
@@ -308,8 +342,8 @@ export async function startHarness(): Promise<Phase4bHarness & { close: () => vo
       }
       return response.json();
     },
-    close() {
-      stopManaged(processes.reverse());
+    async close() {
+      await stopManagedAndWait([...processes].reverse());
     },
   };
 }

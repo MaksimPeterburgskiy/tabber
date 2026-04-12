@@ -1,18 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect } from "@playwright/test";
-import type { TabberDiagnosticsSnapshot, TabberPhase4BScenarioDefinition } from "@tabber/shared";
+import type { TabberDiagnosticsSnapshot, TabberSyncBaselineScenarioDefinition } from "@tabber/shared";
 import { sendRuntimeMessage, startHarness } from "./support/harness";
-import { writePhase4bArtifact } from "./support/artifacts";
+import { writeSyncBaselineArtifact } from "./support/artifacts";
 
 const ROOT_DIR = process.cwd();
 
 const scenarioDefinitions = JSON.parse(
-  fs.readFileSync(path.join(ROOT_DIR, "tests/phase4b/scenarios.json"), "utf8")
-) as TabberPhase4BScenarioDefinition[];
+  fs.readFileSync(path.join(ROOT_DIR, "tests/sync-baselines/scenarios.json"), "utf8")
+) as TabberSyncBaselineScenarioDefinition[];
 let harness: Awaited<ReturnType<typeof startHarness>>;
 
-function scenario(name: string): TabberPhase4BScenarioDefinition {
+function scenario(name: string): TabberSyncBaselineScenarioDefinition {
   const found = scenarioDefinitions.find((entry) => entry.name === name);
   if (!found) throw new Error(`Missing scenario definition: ${name}`);
   return found;
@@ -37,11 +37,11 @@ async function waitIdle(page: any, timeoutMs = 15_000): Promise<void> {
   await sendRuntimeMessage(page, { type: "tabber:test:idle:wait", timeoutMs });
 }
 
-test.beforeAll(async () => {
+test.beforeEach(async () => {
   harness = await startHarness();
 });
 
-test.afterAll(async () => {
+test.afterEach(async () => {
   harness?.close();
 });
 
@@ -53,7 +53,7 @@ test("two-profile convergence", async ({}, testInfo) => {
 
       const seeded = await sendRuntimeMessage<{ workspaceId: string }>(browsers.left.page, {
         type: "tabber:test:fixture:seed",
-        workspaceName: "phase4b-convergence",
+        workspaceName: "sync-baselines-convergence",
         groupCount: 0,
         tabsPerGroup: 0,
       });
@@ -128,7 +128,7 @@ test("two-profile convergence", async ({}, testInfo) => {
       ]);
       expect(rightState.windowMappings.some((mapping: any) => mapping.browserWindowId === rightLinked.windowId)).toBe(true);
 
-      await writePhase4bArtifact(testInfo, {
+      await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
         recordedAt: Date.now(),
@@ -165,7 +165,7 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
 
       const seeded = await sendRuntimeMessage<{ workspaceId: string }>(left.page, {
         type: "tabber:test:fixture:seed",
-        workspaceName: "phase4b-restart",
+        workspaceName: "sync-baselines-restart",
         groupCount: 1,
         tabsPerGroup: 5,
       });
@@ -211,7 +211,7 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
         scenario("restart-reconnect-bootstrap").thresholds?.reconnectVisibleMs ?? 5_000
       );
 
-      await writePhase4bArtifact(testInfo, {
+      await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
         recordedAt: Date.now(),
@@ -250,7 +250,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
         browsers.left.page,
         {
           type: "tabber:test:fixture:seed",
-          workspaceName: "phase4b-medium",
+          workspaceName: "sync-baselines-medium",
           groupCount: 50,
           tabsPerGroup: 2,
         }
@@ -259,7 +259,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
         browsers.left.page,
         {
           type: "tabber:test:fixture:seed",
-          workspaceName: "phase4b-heavy",
+          workspaceName: "sync-baselines-heavy",
           groupCount: 200,
           tabsPerGroup: 2,
         }
@@ -286,7 +286,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       expect(medium.tabCount).toBe(100);
       expect(heavy.tabCount).toBe(400);
 
-      await writePhase4bArtifact(testInfo, {
+      await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
         recordedAt: Date.now(),
@@ -321,19 +321,20 @@ test("concurrent edits", async ({}, testInfo) => {
       const runId = `${harness.runId}-${sanitizeName(testInfo.title)}`;
       await Promise.all([startDiagnostics(browsers.left.page, runId), startDiagnostics(browsers.right.page, runId)]);
 
-      const seeded = await sendRuntimeMessage<{ workspaceId: string }>(browsers.left.page, {
+      const seeded = await sendRuntimeMessage<{ workspaceId: string; groupIds: string[] }>(browsers.left.page, {
         type: "tabber:test:fixture:seed",
-        workspaceName: "phase4b-concurrent",
-        groupCount: 0,
-        tabsPerGroup: 0,
+        workspaceName: "sync-baselines-concurrent",
+        groupCount: 1,
+        tabsPerGroup: 2,
       });
-      const leftLinked = await sendRuntimeMessage<{ group: { id: string }; windowId: number }>(browsers.left.page, {
-        type: "tabber:test:fixture:create-linked-window",
-        workspaceId: seeded.workspaceId,
+      const groupId = seeded.groupIds[0];
+      const leftLinked = await sendRuntimeMessage<{ windowId: number }>(browsers.left.page, {
+        type: "tabber:test:fixture:link-window",
+        groupId,
       });
       const rightLinked = await sendRuntimeMessage<{ windowId: number }>(browsers.right.page, {
         type: "tabber:test:fixture:link-window",
-        groupId: leftLinked.group.id,
+        groupId,
       });
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
 
@@ -342,14 +343,16 @@ test("concurrent edits", async ({}, testInfo) => {
         sendRuntimeMessage(browsers.left.page, {
           type: "tabber:test:window:mutate",
           windowId: leftLinked.windowId,
-          action: "add",
+          action: "navigate",
+          tabIndex: 0,
           url: "https://example.com/from-left",
         }),
         sendRuntimeMessage(browsers.right.page, {
           type: "tabber:test:window:mutate",
           windowId: rightLinked.windowId,
-          action: "add",
-          url: "https://example.com/from-right",
+          action: "pin",
+          tabIndex: 1,
+          pinned: true,
         }),
       ]);
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
@@ -363,10 +366,12 @@ test("concurrent edits", async ({}, testInfo) => {
         harness.fetchServerMetrics(),
       ]);
 
-      expect(tabsForGroup(leftState, leftLinked.group.id)).toEqual(tabsForGroup(rightState, leftLinked.group.id));
-      expect(tabsForGroup(leftState, leftLinked.group.id).length).toBeGreaterThanOrEqual(2);
+      const convergedTabs = tabsForGroup(leftState, groupId);
+      expect(convergedTabs).toEqual(tabsForGroup(rightState, groupId));
+      expect(convergedTabs).toHaveLength(2);
+      expect(convergedTabs.every((tab) => tab.url.length > 0)).toBe(true);
 
-      await writePhase4bArtifact(testInfo, {
+      await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
         recordedAt: Date.now(),

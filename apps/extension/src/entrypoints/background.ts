@@ -2,6 +2,7 @@
 // Handles pinned tab management, session tracking, and linked-window auto-updating
 
 import {
+    applyTabGroupToWindow,
     createTabGroup,
     createEmptyLinkedTabGroupInNewWindow,
     exportExtensionStateSnapshotForTests,
@@ -10,6 +11,7 @@ import {
     getMaterializerDebugState,
     getAppSettings,
     getNextTabGroupName,
+    getTabEntriesForGroup,
     getTabGroup,
     getWindowMappingByBrowserId,
     linkWindowToTabGroup,
@@ -1026,7 +1028,9 @@ async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typ
       snapshot.autoUpdateRetries === 0 &&
       snapshot.ensurePinnedQueued === 0 &&
       !snapshot.materializer.pendingRoot &&
-      snapshot.materializer.pendingWorkspaceIds.length === 0;
+      snapshot.materializer.pendingWorkspaceIds.length === 0 &&
+      !snapshot.materializer.runningRoot &&
+      snapshot.materializer.runningWorkspaceIds.length === 0;
 
     if (isIdle) return snapshot;
     await new Promise((resolve) => setTimeout(resolve, TEST_IDLE_POLL_MS));
@@ -1234,7 +1238,12 @@ export default defineBackground(() => {
             const windowId = window?.id;
             if (!windowId) throw new Error("Failed to create browser window");
             await ensureSession(windowId);
-            await linkWindowToTabGroup(windowId, testMessage.groupId);
+            const tabEntries = await getTabEntriesForGroup(testMessage.groupId);
+            if (tabEntries.length === 0) {
+              await linkWindowToTabGroup(windowId, testMessage.groupId);
+            } else {
+              await applyTabGroupToWindow(windowId, testMessage.groupId, { link: true });
+            }
             return { windowId, groupId: testMessage.groupId };
           })
         );

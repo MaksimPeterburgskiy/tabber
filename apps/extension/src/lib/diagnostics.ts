@@ -26,6 +26,15 @@ function createEmptySnapshot(runId: string | null = null): TabberDiagnosticsSnap
 
 let updateQueue: Promise<void> = Promise.resolve();
 
+async function runSerializedSnapshotOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const resultPromise = updateQueue.catch(() => undefined).then(operation);
+  updateQueue = resultPromise.then(
+    () => undefined,
+    () => undefined
+  );
+  return resultPromise;
+}
+
 async function readSnapshot(): Promise<TabberDiagnosticsSnapshot> {
   if (!TEST_HOOKS_ENABLED) return createEmptySnapshot();
 
@@ -69,15 +78,11 @@ async function updateSnapshot(
 ): Promise<void> {
   if (!TEST_HOOKS_ENABLED) return;
 
-  updateQueue = updateQueue
-    .catch(() => undefined)
-    .then(async () => {
+  await runSerializedSnapshotOperation(async () => {
       const snapshot = await readSnapshot();
       const next = await updater(snapshot);
       await writeSnapshot(next);
     });
-
-  await updateQueue;
 }
 
 export function areExtensionTestHooksEnabled(): boolean {
@@ -85,16 +90,24 @@ export function areExtensionTestHooksEnabled(): boolean {
 }
 
 export async function startExtensionDiagnostics(runId: string): Promise<TabberDiagnosticsSnapshot> {
-  const snapshot = createEmptySnapshot(runId);
-  await writeSnapshot(snapshot);
-  return snapshot;
+  if (!TEST_HOOKS_ENABLED) return createEmptySnapshot(runId);
+
+  return runSerializedSnapshotOperation(async () => {
+    const snapshot = createEmptySnapshot(runId);
+    await writeSnapshot(snapshot);
+    return snapshot;
+  });
 }
 
 export async function resetExtensionDiagnostics(): Promise<TabberDiagnosticsSnapshot> {
-  const current = await readSnapshot();
-  const next = createEmptySnapshot(current.runId);
-  await writeSnapshot(next);
-  return next;
+  if (!TEST_HOOKS_ENABLED) return createEmptySnapshot();
+
+  return runSerializedSnapshotOperation(async () => {
+    const current = await readSnapshot();
+    const next = createEmptySnapshot(current.runId);
+    await writeSnapshot(next);
+    return next;
+  });
 }
 
 export async function recordExtensionDiagnostic(
@@ -138,5 +151,6 @@ export async function recordExtensionDiagnostic(
 }
 
 export async function exportExtensionDiagnostics(): Promise<TabberDiagnosticsSnapshot> {
+  await updateQueue.catch(() => undefined);
   return readSnapshot();
 }

@@ -42,7 +42,7 @@ test.beforeEach(async () => {
 });
 
 test.afterEach(async () => {
-  harness?.close();
+  await harness?.close();
 });
 
 test("two-profile convergence", async ({}, testInfo) => {

@@ -1713,14 +1713,6 @@ export async function applyTabGroupToWindow(
 ): Promise<void> {
   const group = await getTabGroup(groupId);
   if (!group) throw new Error(`Tab group not found: ${groupId}`);
-  const tabEntries = await getTabEntriesForGroup(groupId);
-  if (tabEntries.length === 0) {
-    if (options.link) {
-      await linkWindowToTabGroup(browserWindowId, groupId);
-      return;
-    }
-    return;
-  }
 
   if (options.link) {
     const existingForGroup = await getWindowMapping(groupId);
@@ -1733,6 +1725,11 @@ export async function applyTabGroupToWindow(
     if (isLinkedToDifferentGroup) {
       await unlinkWindowByBrowserId(browserWindowId);
     }
+  }
+
+  const tabEntries = await getTabEntriesForGroup(groupId);
+  if (tabEntries.length === 0) {
+    await db.tabMappings.where("groupId").equals(groupId).delete();
   }
 
   await syncWindowFromTabGroup(browserWindowId, groupId);
@@ -1802,7 +1799,7 @@ export async function createEmptyLinkedTabGroupInNewWindow(params: {
   const win = await browser.windows.create({ url: "about:blank", focused: true });
   if (!win?.id) throw new Error("Failed to create window");
 
-  await linkWindowToTabGroup(win.id, group.id);
+  await applyTabGroupToWindow(win.id, group.id, { link: true });
 
   return { group, windowId: win.id };
 }

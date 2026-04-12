@@ -109,6 +109,11 @@ async function stopManagedAndWait(processes: ManagedProcess[], timeoutMs = 5_000
             return;
           }
 
+          const onExit = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+
           const timer = setTimeout(() => {
             try {
               if (record.useProcessGroup && record.child.pid) {
@@ -119,13 +124,9 @@ async function stopManagedAndWait(processes: ManagedProcess[], timeoutMs = 5_000
             } catch {
               // ignore
             }
-            resolve();
           }, timeoutMs);
 
-          record.child.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
+          record.child.once("exit", onExit);
         })
     )
   );

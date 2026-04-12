@@ -11,7 +11,6 @@ import {
     getMaterializerDebugState,
     getAppSettings,
     getNextTabGroupName,
-    getTabEntriesForGroup,
     getTabGroup,
     getWindowMappingByBrowserId,
     linkWindowToTabGroup,
@@ -68,6 +67,15 @@ type TabberTestMessage =
     }
   | {
       type: "tabber:test:fixture:link-window";
+      groupId: string;
+    }
+  | {
+      type: "tabber:test:fixture:create-window";
+      url?: string;
+    }
+  | {
+      type: "tabber:test:fixture:apply-link-window";
+      windowId: number;
       groupId: string;
     }
   | {
@@ -1254,13 +1262,33 @@ export default defineBackground(() => {
             const windowId = window?.id;
             if (!windowId) throw new Error("Failed to create browser window");
             await ensureSession(windowId);
-            const tabEntries = await getTabEntriesForGroup(testMessage.groupId);
-            if (tabEntries.length === 0) {
-              await linkWindowToTabGroup(windowId, testMessage.groupId);
-            } else {
-              await applyTabGroupToWindow(windowId, testMessage.groupId, { link: true });
-            }
+            await applyTabGroupToWindow(windowId, testMessage.groupId, { link: true });
             return { windowId, groupId: testMessage.groupId };
+          })
+        );
+      }
+
+      if (testMessage.type === "tabber:test:fixture:create-window") {
+        return respond(
+          browser.windows
+            .create({
+              url: testMessage.url ?? "https://example.com/fixture",
+              focused: false,
+            })
+            .then(async (window) => {
+              const windowId = window?.id;
+              if (!windowId) throw new Error("Failed to create browser window");
+              await ensureSession(windowId);
+              return { windowId };
+            })
+        );
+      }
+
+      if (testMessage.type === "tabber:test:fixture:apply-link-window") {
+        return respond(
+          ensureSession(testMessage.windowId).then(async () => {
+            await applyTabGroupToWindow(testMessage.windowId, testMessage.groupId, { link: true });
+            return { ok: true };
           })
         );
       }
@@ -1284,11 +1312,12 @@ export default defineBackground(() => {
     }
 
     if (type === "tabber:settings-updated") {
-      return configureYjsSyncFromSettings()
+      void configureYjsSyncFromSettings()
         .then(async () => scheduleAutoUpdateForAllLinked("settings-updated"))
         .catch((err) => {
           console.warn("[Tabber] Failed to reconfigure sync:", err);
         });
+      return;
     }
 
     if (type === "tabber:db-materialized") {
@@ -1303,9 +1332,10 @@ export default defineBackground(() => {
           ? scheduleAutoUpdateForWorkspace(workspaceId, "db-materialized-workspace")
           : scheduleAutoUpdateForAllLinked("db-materialized-root");
 
-      return promise.catch((err) => {
+      void promise.catch((err) => {
         console.warn("[Tabber] Failed to auto-update linked windows after materialize:", err);
       });
+      return;
     }
   });
 

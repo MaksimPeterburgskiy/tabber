@@ -156,6 +156,43 @@ test("two-profile convergence", async ({}, testInfo) => {
     }
 });
 
+test("empty group link preserves empty saved group", async ({}, testInfo) => {
+    const browser = await harness.openSide("left", testInfo.title);
+    try {
+      const seeded = await sendRuntimeMessage<{ workspaceId: string; groupIds: string[] }>(browser.page, {
+        type: "tabber:test:fixture:seed",
+        workspaceName: "sync-baselines-empty-group-link",
+        groupCount: 1,
+        tabsPerGroup: 0,
+      });
+      const groupId = seeded.groupIds[0];
+      expect(groupId).toBeTruthy();
+
+      const targetWindow = await sendRuntimeMessage<{ windowId: number }>(browser.page, {
+        type: "tabber:test:fixture:create-window",
+        url: "https://example.com/non-empty-window",
+      });
+
+      await sendRuntimeMessage(browser.page, {
+        type: "tabber:test:fixture:apply-link-window",
+        windowId: targetWindow.windowId,
+        groupId,
+      });
+      await waitIdle(browser.page);
+
+      const state = await sendRuntimeMessage<any>(browser.page, { type: "tabber:test:state:export" });
+      expect(tabsForGroup(state, groupId)).toEqual([]);
+      expect(
+        state.windowMappings.some(
+          (mapping: any) =>
+            mapping.groupId === groupId && mapping.browserWindowId === targetWindow.windowId && mapping.isLinked
+        )
+      ).toBe(true);
+    } finally {
+      await browser.close();
+    }
+});
+
 test("restart reconnect bootstrap", async ({}, testInfo) => {
     const left = await harness.openSide("left", `${testInfo.title}-left`);
     let right = await harness.openSide("right", `${testInfo.title}-right`);

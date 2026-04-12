@@ -47,6 +47,7 @@ const ENSURE_PINNED_ALARM_PREFIX = "tabber-ensure-pinned:";
 const ENSURE_PINNED_RETRY_WINDOW_MS = 10 * 60_000;
 const ENSURE_PINNED_ACTIVATION_THROTTLE_MS = 500;
 const TEST_IDLE_POLL_MS = 50;
+const TEST_IDLE_QUIESCENCE_MS = 300;
 
 type TabberTestMessage =
   | { type: "tabber:test:diagnostics:start"; runId: string }
@@ -1016,10 +1017,17 @@ function getBackgroundIdleSnapshot(): {
 
 async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typeof getBackgroundIdleSnapshot>> {
   const deadline = Date.now() + timeoutMs;
+  let idleSince: number | null = null;
 
   while (Date.now() < deadline) {
     await waitForMaterializerIdleForTests(Math.min(timeoutMs, 1_000)).catch(() => undefined);
     const snapshot = getBackgroundIdleSnapshot();
+    const syncInFlight =
+      snapshot.sync.bootstrapInFlightDocs.length > 0 ||
+      snapshot.sync.syncStateInFlightDocs.length > 0 ||
+      snapshot.sync.providerConnectingDocs.length > 0;
+    const syncQuiet =
+      snapshot.sync.lastActivityAt <= Date.now() - TEST_IDLE_QUIESCENCE_MS;
     const isIdle =
       snapshot.ownerActive &&
       snapshot.reconcilePending === 0 &&
@@ -1030,9 +1038,17 @@ async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typ
       !snapshot.materializer.pendingRoot &&
       snapshot.materializer.pendingWorkspaceIds.length === 0 &&
       !snapshot.materializer.runningRoot &&
-      snapshot.materializer.runningWorkspaceIds.length === 0;
+      snapshot.materializer.runningWorkspaceIds.length === 0 &&
+      !syncInFlight;
 
-    if (isIdle) return snapshot;
+    if (isIdle && syncQuiet) {
+      idleSince ??= Date.now();
+      if (Date.now() - idleSince >= TEST_IDLE_QUIESCENCE_MS) {
+        return snapshot;
+      }
+    } else {
+      idleSince = null;
+    }
     await new Promise((resolve) => setTimeout(resolve, TEST_IDLE_POLL_MS));
   }
 

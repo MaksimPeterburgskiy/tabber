@@ -50,11 +50,16 @@ type InternalHandle = TabberYjsDocHandle & {
 
 let syncConfig: TabberSyncConfig = { enabled: false, serverUrl: "", token: "" };
 let syncOwnerActive = false;
+let lastSyncActivityAt = Date.now();
 
 let rootHandle: InternalHandle | null = null;
 const workspaceHandles = new Map<string, InternalHandle>();
 const wsProviderOrigins = new WeakSet<object>();
 const BOOTSTRAP_TIMEOUT_MS = 5_000;
+
+function markSyncActivity(): void {
+  lastSyncActivityAt = Date.now();
+}
 
 function normalizeServerUrl(raw: string): string {
   return raw.replace(/\/+$/, "");
@@ -120,6 +125,7 @@ function isWsProviderOrigin(origin: unknown): boolean {
 
 function destroyProvider(handle: InternalHandle): void {
   if (!handle.wsProvider) return;
+  markSyncActivity();
   handle.wsProvider.destroy();
   handle.wsProvider = null;
   handle.wsServerUrl = null;
@@ -133,12 +139,26 @@ function ensureProvider(handle: InternalHandle, config: TabberSyncConfig): void 
       connect: false,
       params: { token: config.token },
     });
+    handle.wsProvider.on("status", () => {
+      markSyncActivity();
+    });
+    handle.wsProvider.on("sync", () => {
+      markSyncActivity();
+    });
+    handle.wsProvider.on("connection-close", () => {
+      markSyncActivity();
+    });
+    handle.wsProvider.on("connection-error", () => {
+      markSyncActivity();
+    });
     wsProviderOrigins.add(handle.wsProvider as object);
     handle.wsServerUrl = desiredUrl;
+    markSyncActivity();
     return;
   }
 
   handle.wsProvider.params = { token: config.token };
+  markSyncActivity();
 }
 
 async function bootstrapHandleFromServer(
@@ -149,6 +169,7 @@ async function bootstrapHandleFromServer(
   if (handle.bootstrapPromise) return handle.bootstrapPromise;
 
   handle.bootstrapPromise = (async () => {
+    markSyncActivity();
     const startedAt = Date.now();
     const bootstrapUrl = new URL(tabberBootstrapUrlFromWsSyncBaseUrl(config.serverUrl));
     bootstrapUrl.searchParams.set("docName", handle.docName);
@@ -212,6 +233,7 @@ async function bootstrapHandleFromServer(
       }
 
       Y.applyUpdate(handle.doc, update, createOrigin("bootstrap-remote"));
+      markSyncActivity();
       await recordExtensionDiagnostic({
         operation: "sync.bootstrap",
         status: "success",
@@ -243,9 +265,11 @@ async function bootstrapHandleFromServer(
       throw error;
     } finally {
       clearTimeout(timeoutId);
+      markSyncActivity();
     }
   })().finally(() => {
     handle.bootstrapPromise = null;
+    markSyncActivity();
   });
 
   return handle.bootstrapPromise;
@@ -281,6 +305,7 @@ async function ensureHandleSyncState(handle: InternalHandle): Promise<void> {
     if (!handle.syncStatePromise && handle.appliedSyncStateKey === desiredKey) return;
 
     if (!handle.syncStatePromise) {
+      markSyncActivity();
       const configSnapshot = {
         enabled: syncConfig.enabled,
         serverUrl: syncConfig.serverUrl,
@@ -294,6 +319,7 @@ async function ensureHandleSyncState(handle: InternalHandle): Promise<void> {
         })
         .finally(() => {
           handle.syncStatePromise = null;
+          markSyncActivity();
         });
     }
 
@@ -488,12 +514,31 @@ export function getTabberSyncDebugState(): {
   configEnabled: boolean;
   rootHandleReady: boolean;
   workspaceHandles: string[];
+  bootstrapInFlightDocs: string[];
+  syncStateInFlightDocs: string[];
+  providerConnectingDocs: string[];
+  providerConnectedDocs: string[];
+  providerSyncedDocs: string[];
+  lastActivityAt: number;
 } {
+  const handles = [
+    ...(rootHandle ? [rootHandle] : []),
+    ...workspaceHandles.values(),
+  ];
+
   return {
     ownerActive: syncOwnerActive,
     configEnabled: syncConfig.enabled,
     rootHandleReady: rootHandle !== null,
     workspaceHandles: Array.from(workspaceHandles.keys()),
+    bootstrapInFlightDocs: handles.filter((handle) => handle.bootstrapPromise !== null).map((handle) => handle.docName),
+    syncStateInFlightDocs: handles.filter((handle) => handle.syncStatePromise !== null).map((handle) => handle.docName),
+    providerConnectingDocs: handles
+      .filter((handle) => handle.wsProvider?.wsconnecting)
+      .map((handle) => handle.docName),
+    providerConnectedDocs: handles.filter((handle) => handle.wsProvider?.wsconnected).map((handle) => handle.docName),
+    providerSyncedDocs: handles.filter((handle) => handle.wsProvider?.synced).map((handle) => handle.docName),
+    lastActivityAt: lastSyncActivityAt,
   };
 }
 

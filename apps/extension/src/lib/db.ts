@@ -354,6 +354,21 @@ let materializerSettleTimer: number | undefined;
 let pendingRootCause: TabberDocUpdateCause | null = null;
 const workspaceMaterializeTimers = new Map<string, number>();
 const pendingWorkspaceCauses = new Map<string, TabberDocUpdateCause>();
+let rootMaterializeRunningCount = 0;
+const workspaceMaterializeRunningCounts = new Map<string, number>();
+
+function incrementWorkspaceMaterializeRunning(workspaceId: string): void {
+  workspaceMaterializeRunningCounts.set(workspaceId, (workspaceMaterializeRunningCounts.get(workspaceId) ?? 0) + 1);
+}
+
+function decrementWorkspaceMaterializeRunning(workspaceId: string): void {
+  const current = workspaceMaterializeRunningCounts.get(workspaceId) ?? 0;
+  if (current <= 1) {
+    workspaceMaterializeRunningCounts.delete(workspaceId);
+    return;
+  }
+  workspaceMaterializeRunningCounts.set(workspaceId, current - 1);
+}
 const workspaceListenerCleanup = new Map<string, () => void>();
 let rootListenerCleanup: (() => void) | null = null;
 const groupWorkspaceCache = new Map<string, string>();
@@ -513,65 +528,70 @@ async function findWorkspaceForTabEntryId(
 }
 
 async function materializeRootOnce(cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE): Promise<void> {
-  const startedAt = Date.now();
-  const root = await getRootDocHandle();
-  const yWorkspaces = getRootWorkspaceMap(root.doc);
+  rootMaterializeRunningCount += 1;
+  try {
+    const startedAt = Date.now();
+    const root = await getRootDocHandle();
+    const yWorkspaces = getRootWorkspaceMap(root.doc);
 
-  const desired: WorkspaceRecord[] = [];
-  for (const value of yWorkspaces.values()) {
-    desired.push({
-      id: value.id,
-      name: value.name,
-      icon: value.icon,
-      color: value.color,
-      sortOrder: value.sortOrder ?? 0,
-      archived: value.archived ?? false,
-      createdAt: value.createdAt,
-      updatedAt: value.updatedAt,
+    const desired: WorkspaceRecord[] = [];
+    for (const value of yWorkspaces.values()) {
+      desired.push({
+        id: value.id,
+        name: value.name,
+        icon: value.icon,
+        color: value.color,
+        sortOrder: value.sortOrder ?? 0,
+        archived: value.archived ?? false,
+        createdAt: value.createdAt,
+        updatedAt: value.updatedAt,
+      });
+    }
+
+    let rowsWritten = 0;
+    let rowsDeleted = 0;
+
+    await db.transaction("rw", db.workspaces, async () => {
+      const existingIds = new Set<string>((await db.workspaces.toCollection().primaryKeys()) as string[]);
+      const desiredIds = new Set(desired.map((w) => w.id));
+
+      if (desired.length > 0) {
+        await db.workspaces.bulkPut(desired);
+        rowsWritten += desired.length;
+      }
+
+      const toDelete: string[] = [];
+      for (const id of existingIds) {
+        if (!desiredIds.has(id)) toDelete.push(id);
+      }
+      if (toDelete.length > 0) {
+        await db.workspaces.bulkDelete(toDelete);
+        rowsDeleted += toDelete.length;
+      }
     });
+
+    // Ensure workspace docs are loaded and materialized.
+    const workspaceIds = Array.from(yWorkspaces.keys());
+    await Promise.all(workspaceIds.map(async (workspaceId) => materializeWorkspaceOnce(workspaceId, cause)));
+
+    broadcastDbInvalidated({ scope: "root", cause });
+    notifyDbMaterialized("root", undefined, cause);
+
+    await recordExtensionDiagnostic({
+      operation: "materialize.root",
+      status: "success",
+      durationMs: Date.now() - startedAt,
+      cause: cause.reason ?? cause.source,
+      counts: {
+        workspaces: desired.length,
+        rowsWritten,
+        rowsDeleted,
+        materializedWorkspaces: workspaceIds.length,
+      },
+    });
+  } finally {
+    rootMaterializeRunningCount = Math.max(0, rootMaterializeRunningCount - 1);
   }
-
-  let rowsWritten = 0;
-  let rowsDeleted = 0;
-
-  await db.transaction("rw", db.workspaces, async () => {
-    const existingIds = new Set<string>((await db.workspaces.toCollection().primaryKeys()) as string[]);
-    const desiredIds = new Set(desired.map((w) => w.id));
-
-    if (desired.length > 0) {
-      await db.workspaces.bulkPut(desired);
-      rowsWritten += desired.length;
-    }
-
-    const toDelete: string[] = [];
-    for (const id of existingIds) {
-      if (!desiredIds.has(id)) toDelete.push(id);
-    }
-    if (toDelete.length > 0) {
-      await db.workspaces.bulkDelete(toDelete);
-      rowsDeleted += toDelete.length;
-    }
-  });
-
-  // Ensure workspace docs are loaded and materialized.
-  const workspaceIds = Array.from(yWorkspaces.keys());
-  await Promise.all(workspaceIds.map(async (workspaceId) => materializeWorkspaceOnce(workspaceId, cause)));
-
-  broadcastDbInvalidated({ scope: "root", cause });
-  notifyDbMaterialized("root", undefined, cause);
-
-  await recordExtensionDiagnostic({
-    operation: "materialize.root",
-    status: "success",
-    durationMs: Date.now() - startedAt,
-    cause: cause.reason ?? cause.source,
-    counts: {
-      workspaces: desired.length,
-      rowsWritten,
-      rowsDeleted,
-      materializedWorkspaces: workspaceIds.length,
-    },
-  });
 }
 
 async function cleanupLocalStateForDeletedGroups(groupIds: string[]): Promise<void> {
@@ -595,129 +615,134 @@ async function materializeWorkspaceOnce(
   workspaceId: string,
   cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE
 ): Promise<void> {
-  const startedAt = Date.now();
-  const ws = await getWorkspaceDocHandle(workspaceId);
-  const yGroups = getWorkspaceGroupsMap(ws.doc);
-  const yTabs = getWorkspaceTabsMap(ws.doc);
-  const yGroupTabsMap = getWorkspaceGroupTabsMap(ws.doc);
+  incrementWorkspaceMaterializeRunning(workspaceId);
+  try {
+    const startedAt = Date.now();
+    const ws = await getWorkspaceDocHandle(workspaceId);
+    const yGroups = getWorkspaceGroupsMap(ws.doc);
+    const yTabs = getWorkspaceTabsMap(ws.doc);
+    const yGroupTabsMap = getWorkspaceGroupTabsMap(ws.doc);
 
-  const desiredGroups: TabGroupRecord[] = [];
-  for (const value of yGroups.values()) {
-    desiredGroups.push({
-      id: value.id,
-      workspaceId: value.workspaceId,
-      name: value.name,
-      color: value.color,
-      collapsed: value.collapsed ?? false,
-      autoUpdate: value.autoUpdate ?? true,
-      position: 0, // filled below
-      createdAt: value.createdAt,
-      updatedAt: value.updatedAt,
-    });
-  }
-
-  // Refresh group->workspace cache for this workspace.
-  for (const group of desiredGroups) groupWorkspaceCache.set(group.id, workspaceId);
-
-  desiredGroups.sort((a, b) => a.createdAt - b.createdAt);
-  for (let i = 0; i < desiredGroups.length; i++) desiredGroups[i].position = i;
-
-  const desiredTabs: TabEntry[] = [];
-  for (const group of desiredGroups) {
-    const orderArr = yGroupTabsMap.get(group.id);
-    const order = orderArr ? orderArr.toArray() : [];
-    for (let i = 0; i < order.length; i++) {
-      const tabId = order[i];
-      const tab = yTabs.get(tabId);
-      if (!tab) continue;
-      desiredTabs.push({
-        id: tab.id,
-        groupId: tab.groupId,
-        url: tab.url,
-        title: tab.title,
-        favicon: tab.favicon,
-        pinned: tab.pinned ?? false,
-        position: i,
-        createdAt: tab.createdAt,
-        updatedAt: tab.updatedAt,
+    const desiredGroups: TabGroupRecord[] = [];
+    for (const value of yGroups.values()) {
+      desiredGroups.push({
+        id: value.id,
+        workspaceId: value.workspaceId,
+        name: value.name,
+        color: value.color,
+        collapsed: value.collapsed ?? false,
+        autoUpdate: value.autoUpdate ?? true,
+        position: 0, // filled below
+        createdAt: value.createdAt,
+        updatedAt: value.updatedAt,
       });
     }
-  }
 
-  let deletedGroupIds: string[] = [];
-  let rowsWritten = 0;
-  let rowsDeleted = 0;
-  await db.transaction("rw", db.tabGroups, db.tabEntries, async () => {
-    const existingGroupIds = new Set<string>(
-      (await db.tabGroups.where("workspaceId").equals(workspaceId).primaryKeys()) as string[]
-    );
-    const desiredGroupIds = new Set(desiredGroups.map((g) => g.id));
+    // Refresh group->workspace cache for this workspace.
+    for (const group of desiredGroups) groupWorkspaceCache.set(group.id, workspaceId);
 
-    if (desiredGroups.length > 0) {
-      await db.tabGroups.bulkPut(desiredGroups);
-      rowsWritten += desiredGroups.length;
+    desiredGroups.sort((a, b) => a.createdAt - b.createdAt);
+    for (let i = 0; i < desiredGroups.length; i++) desiredGroups[i].position = i;
+
+    const desiredTabs: TabEntry[] = [];
+    for (const group of desiredGroups) {
+      const orderArr = yGroupTabsMap.get(group.id);
+      const order = orderArr ? orderArr.toArray() : [];
+      for (let i = 0; i < order.length; i++) {
+        const tabId = order[i];
+        const tab = yTabs.get(tabId);
+        if (!tab) continue;
+        desiredTabs.push({
+          id: tab.id,
+          groupId: tab.groupId,
+          url: tab.url,
+          title: tab.title,
+          favicon: tab.favicon,
+          pinned: tab.pinned ?? false,
+          position: i,
+          createdAt: tab.createdAt,
+          updatedAt: tab.updatedAt,
+        });
+      }
     }
 
-    deletedGroupIds = [];
-    for (const id of existingGroupIds) {
-      if (!desiredGroupIds.has(id)) deletedGroupIds.push(id);
-    }
-
-    if (deletedGroupIds.length > 0) {
-      await db.tabGroups.bulkDelete(deletedGroupIds);
-      // Remove all tabs for removed groups.
-      await db.tabEntries.where("groupId").anyOf(deletedGroupIds).delete();
-      rowsDeleted += deletedGroupIds.length;
-    }
-
-    // Tabs: replace for all current groups in this workspace.
-    const groupIds = desiredGroups.map((g) => g.id);
-    if (groupIds.length > 0) {
-      const existingTabIds = new Set<string>(
-        (await db.tabEntries.where("groupId").anyOf(groupIds).primaryKeys()) as string[]
+    let deletedGroupIds: string[] = [];
+    let rowsWritten = 0;
+    let rowsDeleted = 0;
+    await db.transaction("rw", db.tabGroups, db.tabEntries, async () => {
+      const existingGroupIds = new Set<string>(
+        (await db.tabGroups.where("workspaceId").equals(workspaceId).primaryKeys()) as string[]
       );
-      const desiredTabIds = new Set(desiredTabs.map((t) => t.id));
+      const desiredGroupIds = new Set(desiredGroups.map((g) => g.id));
 
-      if (desiredTabs.length > 0) {
-        await db.tabEntries.bulkPut(desiredTabs);
-        rowsWritten += desiredTabs.length;
+      if (desiredGroups.length > 0) {
+        await db.tabGroups.bulkPut(desiredGroups);
+        rowsWritten += desiredGroups.length;
       }
 
-      const toDeleteTabs: string[] = [];
-      for (const id of existingTabIds) {
-        if (!desiredTabIds.has(id)) toDeleteTabs.push(id);
+      deletedGroupIds = [];
+      for (const id of existingGroupIds) {
+        if (!desiredGroupIds.has(id)) deletedGroupIds.push(id);
       }
-      if (toDeleteTabs.length > 0) {
-        await db.tabEntries.bulkDelete(toDeleteTabs);
-        rowsDeleted += toDeleteTabs.length;
+
+      if (deletedGroupIds.length > 0) {
+        await db.tabGroups.bulkDelete(deletedGroupIds);
+        // Remove all tabs for removed groups.
+        await db.tabEntries.where("groupId").anyOf(deletedGroupIds).delete();
+        rowsDeleted += deletedGroupIds.length;
       }
-    }
 
-    // Clean local mappings for groups that were removed.
-    // (done outside this transaction, but still serialized by IndexedDB)
-  });
+      // Tabs: replace for all current groups in this workspace.
+      const groupIds = desiredGroups.map((g) => g.id);
+      if (groupIds.length > 0) {
+        const existingTabIds = new Set<string>(
+          (await db.tabEntries.where("groupId").anyOf(groupIds).primaryKeys()) as string[]
+        );
+        const desiredTabIds = new Set(desiredTabs.map((t) => t.id));
 
-  await cleanupLocalStateForDeletedGroups(deletedGroupIds);
+        if (desiredTabs.length > 0) {
+          await db.tabEntries.bulkPut(desiredTabs);
+          rowsWritten += desiredTabs.length;
+        }
 
-  broadcastDbInvalidated({ scope: "workspace", workspaceId, cause });
-  notifyDbMaterialized("workspace", workspaceId, cause);
+        const toDeleteTabs: string[] = [];
+        for (const id of existingTabIds) {
+          if (!desiredTabIds.has(id)) toDeleteTabs.push(id);
+        }
+        if (toDeleteTabs.length > 0) {
+          await db.tabEntries.bulkDelete(toDeleteTabs);
+          rowsDeleted += toDeleteTabs.length;
+        }
+      }
 
-  await recordExtensionDiagnostic({
-    operation: "materialize.workspace",
-    status: "success",
-    durationMs: Date.now() - startedAt,
-    cause: cause.reason ?? cause.source,
-    ids: {
-      workspaceId,
-    },
-    counts: {
-      groups: desiredGroups.length,
-      tabs: desiredTabs.length,
-      rowsWritten,
-      rowsDeleted,
-      deletedGroups: deletedGroupIds.length,
-    },
-  });
+      // Clean local mappings for groups that were removed.
+      // (done outside this transaction, but still serialized by IndexedDB)
+    });
+
+    await cleanupLocalStateForDeletedGroups(deletedGroupIds);
+
+    broadcastDbInvalidated({ scope: "workspace", workspaceId, cause });
+    notifyDbMaterialized("workspace", workspaceId, cause);
+
+    await recordExtensionDiagnostic({
+      operation: "materialize.workspace",
+      status: "success",
+      durationMs: Date.now() - startedAt,
+      cause: cause.reason ?? cause.source,
+      ids: {
+        workspaceId,
+      },
+      counts: {
+        groups: desiredGroups.length,
+        tabs: desiredTabs.length,
+        rowsWritten,
+        rowsDeleted,
+        deletedGroups: deletedGroupIds.length,
+      },
+    });
+  } finally {
+    decrementWorkspaceMaterializeRunning(workspaceId);
+  }
 }
 
 function scheduleMaterializeRoot(cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE): void {
@@ -1688,6 +1713,10 @@ export async function applyTabGroupToWindow(
 ): Promise<void> {
   const group = await getTabGroup(groupId);
   if (!group) throw new Error(`Tab group not found: ${groupId}`);
+  const tabEntries = await getTabEntriesForGroup(groupId);
+  if (tabEntries.length === 0) {
+    throw new Error("Tab group has no tabs");
+  }
 
   if (options.link) {
     const existingForGroup = await getWindowMapping(groupId);
@@ -2185,6 +2214,8 @@ export function getMaterializerDebugState(): {
   activationId: number;
   pendingRoot: boolean;
   pendingWorkspaceIds: string[];
+  runningRoot: boolean;
+  runningWorkspaceIds: string[];
   listenerWorkspaceIds: string[];
 } {
   return {
@@ -2192,6 +2223,8 @@ export function getMaterializerDebugState(): {
     activationId: materializerActivationId,
     pendingRoot: rootMaterializeTimer !== undefined,
     pendingWorkspaceIds: Array.from(workspaceMaterializeTimers.keys()),
+    runningRoot: rootMaterializeRunningCount > 0,
+    runningWorkspaceIds: Array.from(workspaceMaterializeRunningCounts.keys()),
     listenerWorkspaceIds: Array.from(workspaceListenerCleanup.keys()),
   };
 }
@@ -2200,7 +2233,12 @@ export async function waitForMaterializerIdleForTests(timeoutMs = 10_000): Promi
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
-    if (rootMaterializeTimer === undefined && workspaceMaterializeTimers.size === 0) {
+    if (
+      rootMaterializeTimer === undefined &&
+      workspaceMaterializeTimers.size === 0 &&
+      rootMaterializeRunningCount === 0 &&
+      workspaceMaterializeRunningCounts.size === 0
+    ) {
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -2211,6 +2249,7 @@ export async function waitForMaterializerIdleForTests(timeoutMs = 10_000): Promi
 
 export async function resetExtensionLocalStateForTests(): Promise<void> {
   stopYjsMaterializer();
+  await waitForMaterializerIdleForTests();
   await resetTabberYjsForTests();
 
   yjsStorageReadyPromise = null;

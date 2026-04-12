@@ -1715,7 +1715,11 @@ export async function applyTabGroupToWindow(
   if (!group) throw new Error(`Tab group not found: ${groupId}`);
   const tabEntries = await getTabEntriesForGroup(groupId);
   if (tabEntries.length === 0) {
-    throw new Error("Tab group has no tabs");
+    if (options.link) {
+      await linkWindowToTabGroup(browserWindowId, groupId);
+      return;
+    }
+    return;
   }
 
   if (options.link) {

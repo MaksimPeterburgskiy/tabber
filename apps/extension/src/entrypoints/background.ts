@@ -1048,6 +1048,7 @@ async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typ
       snapshot.materializer.pendingWorkspaceIds.length === 0 &&
       !snapshot.materializer.runningRoot &&
       snapshot.materializer.runningWorkspaceIds.length === 0 &&
+      snapshot.materializer.runningListenerSyncCount === 0 &&
       !syncInFlight;
 
     if (isIdle && syncQuiet) {

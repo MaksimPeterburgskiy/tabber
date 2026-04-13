@@ -356,6 +356,7 @@ const workspaceMaterializeTimers = new Map<string, number>();
 const pendingWorkspaceCauses = new Map<string, TabberDocUpdateCause>();
 let rootMaterializeRunningCount = 0;
 const workspaceMaterializeRunningCounts = new Map<string, number>();
+let workspaceListenerSyncRunningCount = 0;
 
 function incrementWorkspaceMaterializeRunning(workspaceId: string): void {
   workspaceMaterializeRunningCounts.set(workspaceId, (workspaceMaterializeRunningCounts.get(workspaceId) ?? 0) + 1);
@@ -849,6 +850,17 @@ async function ensureWorkspaceListenersMatchRoot(
   }
 }
 
+async function runWorkspaceListenerSync(
+  expectedActivationId: number = materializerActivationId
+): Promise<void> {
+  workspaceListenerSyncRunningCount += 1;
+  try {
+    await ensureWorkspaceListenersMatchRoot(expectedActivationId);
+  } finally {
+    workspaceListenerSyncRunningCount = Math.max(0, workspaceListenerSyncRunningCount - 1);
+  }
+}
+
 async function startYjsMaterializer(): Promise<void> {
   if (materializerActive) return;
   materializerActive = true;
@@ -862,14 +874,14 @@ async function startYjsMaterializer(): Promise<void> {
   if (!materializerActive || activationId !== materializerActivationId) return;
   const onRootUpdate = (_update: Uint8Array, origin: unknown) => {
     scheduleMaterializeRoot(classifyTabberDocUpdateOrigin(origin));
-    void ensureWorkspaceListenersMatchRoot(activationId).catch((err) =>
+    void runWorkspaceListenerSync(activationId).catch((err) =>
       console.warn("[Tabber] Failed to sync workspace listeners:", err)
     );
   };
   root.doc.on("update", onRootUpdate);
   rootListenerCleanup = () => root.doc.off("update", onRootUpdate);
 
-  await ensureWorkspaceListenersMatchRoot(activationId);
+  await runWorkspaceListenerSync(activationId);
   if (!materializerActive || activationId !== materializerActivationId) {
     rootListenerCleanup?.();
     rootListenerCleanup = null;
@@ -894,7 +906,7 @@ async function startYjsMaterializer(): Promise<void> {
   materializerSettleTimer = setTimeout(() => {
     materializerSettleTimer = undefined;
     if (!materializerActive) return;
-    void ensureWorkspaceListenersMatchRoot(activationId).catch((err) =>
+    void runWorkspaceListenerSync(activationId).catch((err) =>
       console.warn("[Tabber] Failed to re-sync workspace listeners after activation:", err)
     );
     scheduleMaterializeRoot({
@@ -2218,6 +2230,7 @@ export function getMaterializerDebugState(): {
   pendingWorkspaceIds: string[];
   runningRoot: boolean;
   runningWorkspaceIds: string[];
+  runningListenerSyncCount: number;
   listenerWorkspaceIds: string[];
 } {
   return {
@@ -2228,6 +2241,7 @@ export function getMaterializerDebugState(): {
     pendingWorkspaceIds: Array.from(workspaceMaterializeTimers.keys()),
     runningRoot: rootMaterializeRunningCount > 0,
     runningWorkspaceIds: Array.from(workspaceMaterializeRunningCounts.keys()),
+    runningListenerSyncCount: workspaceListenerSyncRunningCount,
     listenerWorkspaceIds: Array.from(workspaceListenerCleanup.keys()),
   };
 }
@@ -2241,7 +2255,8 @@ export async function waitForMaterializerIdleForTests(timeoutMs = 10_000): Promi
       materializerSettleTimer === undefined &&
       workspaceMaterializeTimers.size === 0 &&
       rootMaterializeRunningCount === 0 &&
-      workspaceMaterializeRunningCounts.size === 0
+      workspaceMaterializeRunningCounts.size === 0 &&
+      workspaceListenerSyncRunningCount === 0
     ) {
       return;
     }

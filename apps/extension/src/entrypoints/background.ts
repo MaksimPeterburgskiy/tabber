@@ -30,7 +30,7 @@ import {
   resetExtensionDiagnostics,
   startExtensionDiagnostics,
 } from "@/lib/diagnostics";
-import { startTabberSyncOwnerLease } from "@/lib/syncOwner";
+import { clearTabberSyncOwnerLeaseForTests, startTabberSyncOwnerLease } from "@/lib/syncOwner";
 import { syncWindowFromTabGroup } from "@/lib/windowAutoUpdate";
 import {
   getTabberSyncDebugState,
@@ -135,13 +135,41 @@ const BACKGROUND_RUNTIME_STATE_KEY = "tabber:background-runtime-state";
 let runtimeStatePersistPromise: Promise<void> | null = null;
 let runtimeStatePersistDirty = false;
 
-type StorageAreaLike = Pick<Browser.storage.StorageArea, "get" | "set">;
+type StorageAreaLike = Pick<Browser.storage.StorageArea, "get" | "set" | "remove">;
 
 function getSessionStorageArea(): StorageAreaLike {
   const sessionArea = (browser.storage as unknown as {
     session?: Browser.storage.StorageArea;
   }).session;
   return sessionArea ?? browser.storage.local;
+}
+
+async function resetBackgroundRuntimeStateForTests(): Promise<void> {
+  runtimeStatePersistDirty = false;
+  await runtimeStatePersistPromise?.catch(() => undefined);
+  runtimeStatePersistPromise = null;
+
+  for (const state of reconcileStateByWindowId.values()) {
+    if (state.timerId !== undefined) clearTimeout(state.timerId);
+  }
+  for (const retryTimer of autoUpdateRetryTimers.values()) {
+    clearTimeout(retryTimer);
+  }
+
+  dashboardTabIdByWindowId.clear();
+  ensurePinnedInWindowQueue.clear();
+  ensurePinnedLastActivatedEnsureMs.clear();
+  ensurePinnedRetryState.clear();
+  detachedTabs.clear();
+  autoUpdateInWindowQueue.clear();
+  autoUpdateActiveWindows.clear();
+  reconcileSuppressUntilMs.clear();
+  autoUpdateSuppressUntilMs.clear();
+  autoUpdateRetryTimers.clear();
+  autoUpdateRetryState.clear();
+  reconcileStateByWindowId.clear();
+
+  await getSessionStorageArea().remove(BACKGROUND_RUNTIME_STATE_KEY).catch(() => undefined);
 }
 
 function mapToArray<V>(map: Map<number, V>): Array<[number, V]> {
@@ -1226,16 +1254,12 @@ export default defineBackground(() => {
       if (testMessage.type === "tabber:test:fixture:reset-state") {
         return respond(
           resetExtensionLocalStateForTests().then(async () => {
+            await resetBackgroundRuntimeStateForTests();
             backgroundOwnsSync = false;
+            await clearTabberSyncOwnerLeaseForTests();
             await setTabberSyncOwnerActive(false);
-            const localArea = browser.storage.local as Browser.storage.StorageArea & {
-              clear?: () => Promise<void>;
-            };
-            const sessionArea = (browser.storage as unknown as {
-              session?: Browser.storage.StorageArea & { clear?: () => Promise<void> };
-            }).session;
-            await localArea.clear?.();
-            await sessionArea?.clear?.();
+            await resetExtensionDiagnostics();
+            await configureYjsSyncFromSettings();
             return { ok: true };
           })
         );

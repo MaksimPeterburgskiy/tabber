@@ -383,15 +383,26 @@ export async function launchPlaywrightBrowser({ buildDir, label, profileDir, hea
     await page.goto("about:blank");
   }
 
-  const serviceWorker =
-    context.serviceWorkers()[0] ??
-    (await context.waitForEvent("serviceworker", { timeout: 15_000 }).catch(() => null));
-
+  let serviceWorker = context.serviceWorkers()[0];
   if (!serviceWorker) {
-    console.warn(`[Tabber] Playwright profile ${label} did not expose an extension service worker yet.`);
-    return { context, extensionId: null, serviceWorker: null };
+    try {
+      serviceWorker = await context.waitForEvent("serviceworker", { timeout: 15_000 });
+    } catch {
+      await context.close().catch(() => {});
+      throw new Error(
+        `[Tabber] Playwright profile ${label} never exposed an extension service worker. ` +
+          `The extension id could not be resolved from ${buildDir}.`
+      );
+    }
   }
 
   const extensionId = new URL(serviceWorker.url()).host;
+  if (!extensionId) {
+    await context.close().catch(() => {});
+    throw new Error(
+      `[Tabber] Playwright profile ${label} exposed a service worker, but the extension id could not be resolved.`
+    );
+  }
+
   return { context, extensionId, serviceWorker };
 }

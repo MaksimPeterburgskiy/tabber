@@ -71,4 +71,43 @@ describe("planTabGroupReconcile", () => {
     expect(plan.closedEntryIds).toEqual(["entry-a"]);
     expect(plan.removedEntryIds).toEqual(["entry-a"]);
   });
+
+  it("removes stale mappings when a browser tab is remapped to a different entry", () => {
+    const plan = planTabGroupReconcile({
+      browserTabs: [
+        {
+          browserTabId: 1,
+          url: "https://example.com/a",
+          title: "A",
+          pinned: false,
+        },
+      ],
+      previousOrder: ["entry-a"],
+      previousEntriesById: new Map([
+        [
+          "entry-a",
+          {
+            id: "entry-a",
+            groupId: "group-1",
+            url: "https://example.com/a",
+            title: "A",
+            createdAt: 1,
+          },
+        ],
+      ]),
+      existingMappings: [{ tabEntryId: "stale-entry", browserTabId: 1, groupId: "group-1" }],
+      groupId: "group-1",
+      timestamp: 10,
+      generateId: () => "generated",
+    });
+
+    expect(plan.mappingPuts).toEqual([
+      {
+        tabEntryId: "entry-a",
+        browserTabId: 1,
+        groupId: "group-1",
+      },
+    ]);
+    expect(plan.removedEntryIds).toEqual(["stale-entry"]);
+  });
 });

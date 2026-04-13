@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect } from "@playwright/test";
-import type { TabberDiagnosticsSnapshot, TabberSyncBaselineScenarioDefinition } from "@tabber/shared";
+import type {
+  TabberDiagnosticsSnapshot,
+  TabberSyncBaselineScenarioDefinition,
+  TabberSyncBaselineThresholds,
+} from "@tabber/shared";
 import { sendRuntimeMessage, startHarness } from "./support/harness";
 import { writeSyncBaselineArtifact } from "./support/artifacts";
 
@@ -35,6 +39,58 @@ async function exportDiagnostics(page: any): Promise<TabberDiagnosticsSnapshot> 
 
 async function waitIdle(page: any, timeoutMs = 15_000): Promise<void> {
   await sendRuntimeMessage(page, { type: "tabber:test:idle:wait", timeoutMs });
+}
+
+function percentile(values: number[], p: number): number {
+  if (values.length === 0) {
+    throw new Error("Cannot calculate a percentile from an empty set of values.");
+  }
+
+  const sorted = [...values].sort((left, right) => left - right);
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
+  return sorted[index];
+}
+
+function collectMeasuredMetrics(snapshots: TabberDiagnosticsSnapshot[], extraMetrics: Record<string, number>) {
+  const reconcileDurations = snapshots.flatMap((snapshot) =>
+    snapshot.events
+      .filter((event) => event.operation === "reconcile.run" && typeof event.durationMs === "number")
+      .map((event) => event.durationMs as number)
+  );
+  const applyPasses = snapshots.reduce(
+    (count, snapshot) =>
+      count +
+      snapshot.events.filter((event) => event.operation === "apply.sync-window" && event.status === "success").length,
+    0
+  );
+
+  const metrics: Record<string, number> = {
+    ...extraMetrics,
+    maxApplyPassesPerRemoteChange: applyPasses,
+  };
+
+  if (reconcileDurations.length > 0) {
+    metrics.localReconcileP95Ms = percentile(reconcileDurations, 0.95);
+  }
+
+  return metrics;
+}
+
+function assertScenarioThresholds(
+  scenarioName: string,
+  thresholds: TabberSyncBaselineThresholds | undefined,
+  metrics: Record<string, number>
+): void {
+  if (!thresholds) return;
+
+  for (const [thresholdName, thresholdValue] of Object.entries(thresholds)) {
+    const measuredValue = metrics[thresholdName];
+    if (typeof measuredValue !== "number") {
+      throw new Error(`Missing measured metric ${thresholdName} for scenario ${scenarioName}.`);
+    }
+
+    expect(measuredValue, `${scenarioName}.${thresholdName}`).toBeLessThanOrEqual(thresholdValue);
+  }
 }
 
 test.beforeEach(async () => {
@@ -138,19 +194,25 @@ test("two-profile convergence", async ({}, testInfo) => {
       ]);
       expect(rightState.windowMappings.some((mapping: any) => mapping.browserWindowId === rightLinked.windowId)).toBe(true);
 
+      const thresholds = scenario("two-profile-convergence").thresholds;
+      const metrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {
+        convergenceP95Ms: convergenceMs,
+      });
+      assertScenarioThresholds("two-profile-convergence", thresholds, metrics);
+
       await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
         recordedAt: Date.now(),
-        worktreeName: harness.runId,
+        worktreeName: harness.worktreeName,
         scenario: {
           name: scenario("two-profile-convergence").name,
           startedAt,
           finishedAt: Date.now(),
           status: "passed",
-          thresholds: scenario("two-profile-convergence").thresholds,
+          thresholds,
           metrics: {
-            convergenceMs,
+            ...metrics,
             leftEventCount: leftDiagnostics.events.length,
             rightEventCount: rightDiagnostics.events.length,
           },
@@ -258,19 +320,25 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
         scenario("restart-reconnect-bootstrap").thresholds?.reconnectVisibleMs ?? 5_000
       );
 
+      const thresholds = scenario("restart-reconnect-bootstrap").thresholds;
+      const metrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {
+        reconnectVisibleMs,
+      });
+      assertScenarioThresholds("restart-reconnect-bootstrap", thresholds, metrics);
+
       await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
         recordedAt: Date.now(),
-        worktreeName: harness.runId,
+        worktreeName: harness.worktreeName,
         scenario: {
           name: scenario("restart-reconnect-bootstrap").name,
           startedAt: restartStartedAt,
           finishedAt: Date.now(),
           status: "passed",
-          thresholds: scenario("restart-reconnect-bootstrap").thresholds,
+          thresholds,
           metrics: {
-            reconnectVisibleMs,
+            ...metrics,
             leftEventCount: leftDiagnostics.events.length,
             rightEventCount: rightDiagnostics.events.length,
           },
@@ -292,7 +360,6 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       const runId = `${harness.runId}-${sanitizeName(testInfo.title)}`;
       await Promise.all([startDiagnostics(browsers.left.page, runId), startDiagnostics(browsers.right.page, runId)]);
 
-      const startedAt = Date.now();
       const medium = await sendRuntimeMessage<{ workspaceId: string; groupIds: string[]; tabCount: number }>(
         browsers.left.page,
         {
@@ -313,18 +380,64 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       );
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
 
+      const mediumStartedAt = Date.now();
       await sendRuntimeMessage(browsers.right.page, {
         type: "tabber:test:fixture:link-window",
         groupId: medium.groupIds[0],
       });
+      await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page, 30_000)]);
+      const mediumReconnectVisibleMs = Date.now() - mediumStartedAt;
+
+      const mediumDiagnostics = await Promise.all([
+        exportDiagnostics(browsers.left.page),
+        exportDiagnostics(browsers.right.page),
+      ]);
+      const mediumServerMetrics = await harness.fetchServerMetrics();
+
+      const mediumThresholds = scenario("large-bootstrap-medium").thresholds;
+      const mediumMetrics = collectMeasuredMetrics(mediumDiagnostics, {
+        reconnectVisibleMs: mediumReconnectVisibleMs,
+      });
+      assertScenarioThresholds("large-bootstrap-medium", mediumThresholds, mediumMetrics);
+      const mediumFinishedAt = Date.now();
+
+      await writeSyncBaselineArtifact(
+        testInfo,
+        {
+          schemaVersion: 1,
+          runId,
+          recordedAt: mediumFinishedAt,
+          worktreeName: harness.worktreeName,
+          scenario: {
+            name: scenario("large-bootstrap-medium").name,
+            startedAt: mediumStartedAt,
+            finishedAt: mediumFinishedAt,
+            status: "passed",
+            thresholds: mediumThresholds,
+            metrics: {
+              ...mediumMetrics,
+              mediumGroups: medium.groupIds.length,
+              mediumTabs: medium.tabCount,
+            },
+          },
+          extension: {
+            left: mediumDiagnostics[0],
+            right: mediumDiagnostics[1],
+          },
+          server: mediumServerMetrics.metrics,
+        },
+        { fileNameSuffix: "medium" }
+      );
+
+      const heavyStartedAt = Date.now();
       await sendRuntimeMessage(browsers.right.page, {
         type: "tabber:test:fixture:link-window",
         groupId: heavy.groupIds[0],
       });
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page, 30_000)]);
-      const reconnectVisibleMs = Date.now() - startedAt;
+      const heavyReconnectVisibleMs = Date.now() - heavyStartedAt;
 
-      const [leftDiagnostics, rightDiagnostics, serverMetrics] = await Promise.all([
+      const [leftDiagnostics, rightDiagnostics, heavyServerMetrics] = await Promise.all([
         exportDiagnostics(browsers.left.page),
         exportDiagnostics(browsers.right.page),
         harness.fetchServerMetrics(),
@@ -333,6 +446,11 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       expect(medium.tabCount).toBe(100);
       expect(heavy.tabCount).toBe(400);
 
+      const heavyThresholds = scenario("large-bootstrap-heavy").thresholds;
+      const heavyMetrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {
+        reconnectVisibleMs: heavyReconnectVisibleMs,
+      });
+      assertScenarioThresholds("large-bootstrap-heavy", heavyThresholds, heavyMetrics);
       const finishedAt = Date.now();
 
       await writeSyncBaselineArtifact(
@@ -341,43 +459,15 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
           schemaVersion: 1,
           runId,
           recordedAt: finishedAt,
-          worktreeName: harness.runId,
-          scenario: {
-            name: scenario("large-bootstrap-medium").name,
-            startedAt,
-            finishedAt,
-            status: "passed",
-            thresholds: scenario("large-bootstrap-medium").thresholds,
-            metrics: {
-              reconnectVisibleMs,
-              mediumGroups: medium.groupIds.length,
-              mediumTabs: medium.tabCount,
-            },
-          },
-          extension: {
-            left: leftDiagnostics,
-            right: rightDiagnostics,
-          },
-          server: serverMetrics.metrics,
-        },
-        { fileNameSuffix: "medium" }
-      );
-
-      await writeSyncBaselineArtifact(
-        testInfo,
-        {
-          schemaVersion: 1,
-          runId,
-          recordedAt: finishedAt,
-          worktreeName: harness.runId,
+          worktreeName: harness.worktreeName,
           scenario: {
             name: scenario("large-bootstrap-heavy").name,
-            startedAt,
+            startedAt: heavyStartedAt,
             finishedAt,
             status: "passed",
-            thresholds: scenario("large-bootstrap-heavy").thresholds,
+            thresholds: heavyThresholds,
             metrics: {
-              reconnectVisibleMs,
+              ...heavyMetrics,
               heavyGroups: heavy.groupIds.length,
               heavyTabs: heavy.tabCount,
             },
@@ -386,7 +476,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
             left: leftDiagnostics,
             right: rightDiagnostics,
           },
-          server: serverMetrics.metrics,
+          server: heavyServerMetrics.metrics,
         },
         { fileNameSuffix: "heavy" }
       );
@@ -451,19 +541,25 @@ test("concurrent edits", async ({}, testInfo) => {
       expect(convergedTabs.length).toBeGreaterThanOrEqual(2);
       expect(convergedTabs.every((tab) => tab.url.length > 0)).toBe(true);
 
+      const thresholds = scenario("concurrent-edits").thresholds;
+      const metrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {
+        convergenceP95Ms: convergenceMs,
+      });
+      assertScenarioThresholds("concurrent-edits", thresholds, metrics);
+
       await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
         recordedAt: Date.now(),
-        worktreeName: harness.runId,
+        worktreeName: harness.worktreeName,
         scenario: {
           name: scenario("concurrent-edits").name,
           startedAt,
           finishedAt: Date.now(),
           status: "passed",
-          thresholds: scenario("concurrent-edits").thresholds,
+          thresholds,
           metrics: {
-            convergenceMs,
+            ...metrics,
             leftEventCount: leftDiagnostics.events.length,
             rightEventCount: rightDiagnostics.events.length,
           },

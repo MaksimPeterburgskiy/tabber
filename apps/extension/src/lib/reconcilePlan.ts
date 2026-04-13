@@ -85,6 +85,7 @@ export function planTabGroupReconcile(params: {
   const nextTabEntryIds: string[] = [];
   const mappingPuts: ReconcileExistingMapping[] = [];
   const plannedTabUpserts: PlannedTabUpsert[] = [];
+  const desiredEntryIdByBrowserTabId = new Map<number, string>();
 
   let stableIdReuses = 0;
   let generatedIds = 0;
@@ -114,6 +115,7 @@ export function planTabGroupReconcile(params: {
 
     nextTabEntryIds.push(desiredEntryId);
     usedEntryIds.add(desiredEntryId);
+    desiredEntryIdByBrowserTabId.set(tab.browserTabId, desiredEntryId);
 
     if (!existingMapping || existingMapping.tabEntryId !== desiredEntryId) {
       mappingPuts.push({
@@ -161,6 +163,14 @@ export function planTabGroupReconcile(params: {
     new Set(
       params.existingMappings
         .filter((mapping) => !currentBrowserTabIds.has(mapping.browserTabId) || closedSet.has(mapping.tabEntryId))
+        .concat(
+          params.existingMappings.filter(
+            (mapping) =>
+              currentBrowserTabIds.has(mapping.browserTabId) &&
+              desiredEntryIdByBrowserTabId.get(mapping.browserTabId) !== undefined &&
+              desiredEntryIdByBrowserTabId.get(mapping.browserTabId) !== mapping.tabEntryId
+          )
+        )
         .map((mapping) => mapping.tabEntryId)
     )
   );

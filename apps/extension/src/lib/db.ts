@@ -1726,6 +1726,7 @@ export async function applyTabGroupToWindow(
   const group = await getTabGroup(groupId);
   if (!group) throw new Error(`Tab group not found: ${groupId}`);
 
+  let relinkWindow = false;
   if (options.link) {
     const existingForGroup = await getWindowMapping(groupId);
     if (existingForGroup && existingForGroup.browserWindowId !== browserWindowId) {
@@ -1733,10 +1734,7 @@ export async function applyTabGroupToWindow(
     }
 
     const existingForWindow = await db.windowMappings.where("browserWindowId").equals(browserWindowId).toArray();
-    const isLinkedToDifferentGroup = existingForWindow.some((mapping) => mapping.groupId !== groupId);
-    if (isLinkedToDifferentGroup) {
-      await unlinkWindowByBrowserId(browserWindowId);
-    }
+    relinkWindow = existingForWindow.some((mapping) => mapping.groupId !== groupId);
   }
 
   const tabEntries = await getTabEntriesForGroup(groupId);
@@ -1747,6 +1745,9 @@ export async function applyTabGroupToWindow(
   await syncWindowFromTabGroup(browserWindowId, groupId);
 
   if (options.link) {
+    if (relinkWindow) {
+      await unlinkWindowByBrowserId(browserWindowId);
+    }
     await setWindowMapping(groupId, browserWindowId, true);
     await setSessionLinkedGroup(browserWindowId, groupId);
   }
@@ -2272,6 +2273,7 @@ export async function resetExtensionLocalStateForTests(): Promise<void> {
   await resetTabberYjsForTests();
 
   yjsStorageReadyPromise = null;
+  settingsCache = null;
   groupWorkspaceCache.clear();
 
   await db.transaction(

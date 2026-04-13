@@ -1,7 +1,7 @@
 import type { BrowserContext, Page, Worker } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 
 const ROOT_DIR = process.cwd();
 
@@ -14,19 +14,25 @@ type ManagedProcess = {
   exited: Promise<never>;
 };
 
+type BrowserHandle = {
+  context: BrowserContext;
+  worker: Worker;
+  page: Page;
+  extensionId: string;
+  close: () => Promise<void>;
+};
+
 type Phase4bHarness = {
   runId: string;
+  worktreeName: string;
   serverUrl: string;
   token: string;
-  openSide: (
-    side: "left" | "right",
-    testName: string
-  ) => Promise<{ context: BrowserContext; worker: Worker; page: Page; extensionId: string; close: () => Promise<void> }>;
+  openSide: (side: "left" | "right", testName: string) => Promise<BrowserHandle>;
   withBrowsers: (
     testName: string
   ) => Promise<{
-    left: { context: BrowserContext; worker: Worker; page: Page; extensionId: string };
-    right: { context: BrowserContext; worker: Worker; page: Page; extensionId: string };
+    left: BrowserHandle;
+    right: BrowserHandle;
     close: () => Promise<void>;
   }>;
   fetchServerMetrics: () => Promise<any>;
@@ -36,62 +42,27 @@ function sanitize(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
-function tryListPortPids(port: number): number[] {
-  try {
-    const output = execFileSync("lsof", ["-ti", `tcp:${port}`], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    return output
-      .split(/\s+/)
-      .map((value) => Number.parseInt(value, 10))
-      .filter((value) => Number.isInteger(value) && value > 0);
-  } catch {
-    return [];
-  }
-}
-
-async function ensurePortsReleased(ports: number[], timeoutMs = 5_000): Promise<void> {
+async function waitForPortsToBeFree(
+  checkPort: (portValue: string) => Promise<string>,
+  ports: number[],
+  timeoutMs = 5_000
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
 
-  for (const port of ports) {
-    const pids = tryListPortPids(port);
-    for (const pid of pids) {
-      try {
-        process.kill(pid, "SIGTERM");
-      } catch {
-        // ignore
-      }
-    }
-  }
-
   while (Date.now() < deadline) {
-    const busyPorts = ports.filter((port) => tryListPortPids(port).length > 0);
+    const checks = await Promise.all(ports.map(async (port) => [port, await checkPort(String(port))] as const));
+    const busyPorts = checks.filter(([, status]) => status !== "available").map(([port]) => port);
     if (busyPorts.length === 0) return;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
-  for (const port of ports) {
-    const pids = tryListPortPids(port);
-    for (const pid of pids) {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  const finalDeadline = Date.now() + timeoutMs;
-  while (Date.now() < finalDeadline) {
-    const busyPorts = ports.filter((port) => tryListPortPids(port).length > 0);
-    if (busyPorts.length === 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-
-  const busyPorts = ports.filter((port) => tryListPortPids(port).length > 0);
+  const checks = await Promise.all(ports.map(async (port) => [port, await checkPort(String(port))] as const));
+  const busyPorts = checks.filter(([, status]) => status !== "available").map(([port]) => port);
   if (busyPorts.length > 0) {
-    throw new Error(`Timed out waiting for ports to clear: ${busyPorts.join(", ")}`);
+    throw new Error(
+      `Timed out waiting for harness ports to clear: ${busyPorts.join(", ")}. ` +
+        `Close the existing process using those ports and retry.`
+    );
   }
 }
 
@@ -340,7 +311,7 @@ export async function startHarness(): Promise<Phase4bHarness & { close: () => Pr
     },
   });
 
-  await ensurePortsReleased([pairPlan.info.serverPort, pairPlan.primary.port, pairPlan.secondary.port]);
+  await waitForPortsToBeFree(runtime.checkPort, [pairPlan.info.serverPort, pairPlan.primary.port, pairPlan.secondary.port]);
   fs.rmSync(pairPlan.primary.buildDir, { recursive: true, force: true });
   fs.rmSync(pairPlan.secondary.buildDir, { recursive: true, force: true });
 
@@ -410,31 +381,50 @@ export async function startHarness(): Promise<Phase4bHarness & { close: () => Pr
       side === "left"
         ? await createBrowser(pairPlan.primary.buildDir, profileDir, `${safeName}-left`)
         : await createBrowser(pairPlan.secondary.buildDir, profileDir, `${safeName}-right`);
-    const page = await openDashboardPage(selected.context, selected.extensionId);
-    return {
-      ...selected,
-      page,
-      close: async () => {
-        await selected.context.close();
-      },
-    };
+    try {
+      const page = await openDashboardPage(selected.context, selected.extensionId);
+      return {
+        ...selected,
+        page,
+        close: async () => {
+          await selected.context.close();
+        },
+      };
+    } catch (error) {
+      await selected.context.close().catch(() => {});
+      throw error;
+    }
   }
 
   return {
     runId,
+    worktreeName: pairPlan.info.worktreeName,
     serverUrl: pairPlan.info.serverUrl,
     token: pairPlan.info.syncToken,
     openSide,
     async withBrowsers(testName: string) {
-      const [left, right] = await Promise.all([openSide("left", testName), openSide("right", testName)]);
+      const [leftResult, rightResult] = await Promise.allSettled([
+        openSide("left", testName),
+        openSide("right", testName),
+      ]);
 
-      return {
-        left,
-        right,
-        close: async () => {
-          await Promise.allSettled([left.context.close(), right.context.close()]);
-        },
-      };
+      if (leftResult.status === "fulfilled" && rightResult.status === "fulfilled") {
+        return {
+          left: leftResult.value,
+          right: rightResult.value,
+          close: async () => {
+            await Promise.allSettled([leftResult.value.context.close(), rightResult.value.context.close()]);
+          },
+        };
+      }
+
+      const openedBrowsers = [leftResult, rightResult]
+        .filter((result): result is PromiseFulfilledResult<BrowserHandle> => result.status === "fulfilled")
+        .map((result) => result.value);
+
+      await Promise.allSettled(openedBrowsers.map((browser) => browser.close()));
+
+      throw leftResult.status === "rejected" ? leftResult.reason : rightResult.reason;
     },
     async fetchServerMetrics() {
       const response = await fetch(`${pairPlan.info.serverUrl}/healthz?metrics=1`, {

@@ -45,6 +45,16 @@ test.afterEach(async () => {
   await harness?.close();
 });
 
+test("idle wait after reset without owner", async ({}, testInfo) => {
+  const left = await harness.openSide("left", testInfo.title);
+  try {
+    await sendRuntimeMessage(left.page, { type: "tabber:test:fixture:reset-state" });
+    await waitIdle(left.page, 5_000);
+  } finally {
+    await left.close();
+  }
+});
+
 test("two-profile convergence", async ({}, testInfo) => {
     const browsers = await harness.withBrowsers(testInfo.title);
     try {

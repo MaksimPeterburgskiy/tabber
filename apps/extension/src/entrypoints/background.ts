@@ -1030,10 +1030,12 @@ async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typ
   while (Date.now() < deadline) {
     await waitForMaterializerIdleForTests(Math.min(timeoutMs, 1_000)).catch(() => undefined);
     const snapshot = getBackgroundIdleSnapshot();
+    const syncedProviderDocs = new Set(snapshot.sync.providerSyncedDocs);
     const syncInFlight =
       snapshot.sync.bootstrapInFlightDocs.length > 0 ||
       snapshot.sync.syncStateInFlightDocs.length > 0 ||
-      snapshot.sync.providerConnectingDocs.length > 0;
+      snapshot.sync.providerConnectingDocs.length > 0 ||
+      snapshot.sync.providerConnectedDocs.some((docName) => !syncedProviderDocs.has(docName));
     const syncQuiet =
       snapshot.sync.lastActivityAt <= Date.now() - TEST_IDLE_QUIESCENCE_MS;
     const isIdle =

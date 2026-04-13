@@ -672,7 +672,7 @@ function scheduleReconcileTimer(windowId: number): void {
   if (autoUpdateActiveWindows.has(windowId)) {
     runAtMs = Math.max(runAtMs, nowMs + 100);
     void recordExtensionDiagnostic({
-      operation: "reconcile.run",
+      operation: "reconcile.schedule",
       status: "deferred",
       ids: {
         windowId,
@@ -697,7 +697,7 @@ async function runReconcile(windowId: number): Promise<void> {
 
   // Don't reconcile mid-apply, and don't reconcile while we're intentionally ignoring apply-induced tab events.
   if (autoUpdateActiveWindows.has(windowId) || isReconcileSuppressedForWindow(windowId)) {
-    await recordExtensionDiagnostic({
+    void recordExtensionDiagnostic({
       operation: "reconcile.run",
       status: autoUpdateActiveWindows.has(windowId) ? "deferred" : "suppressed",
       ids: {
@@ -1039,7 +1039,6 @@ async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typ
     const syncQuiet =
       snapshot.sync.lastActivityAt <= Date.now() - TEST_IDLE_QUIESCENCE_MS;
     const isIdle =
-      snapshot.ownerActive &&
       snapshot.reconcilePending === 0 &&
       snapshot.reconcileRunning === 0 &&
       snapshot.autoUpdateActive === 0 &&
@@ -1227,6 +1226,8 @@ export default defineBackground(() => {
       if (testMessage.type === "tabber:test:fixture:reset-state") {
         return respond(
           resetExtensionLocalStateForTests().then(async () => {
+            backgroundOwnsSync = false;
+            await setTabberSyncOwnerActive(false);
             const localArea = browser.storage.local as Browser.storage.StorageArea & {
               clear?: () => Promise<void>;
             };

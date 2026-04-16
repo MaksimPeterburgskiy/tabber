@@ -1225,19 +1225,19 @@ export default defineBackground(() => {
     if (!msg || typeof msg !== "object") return;
     const type = (msg as { type?: unknown }).type;
 
+    const respond = <T>(promise: Promise<T>) => {
+      void promise
+        .then((value) => sendResponse?.(value))
+        .catch((error) =>
+          sendResponse?.({
+            __tabberTestError: error instanceof Error ? error.message : String(error),
+          })
+        );
+      return true;
+    };
+
     if (areExtensionTestHooksEnabled() && typeof type === "string" && type.startsWith("tabber:test:")) {
       const testMessage = msg as TabberTestMessage;
-
-      const respond = <T>(promise: Promise<T>) => {
-        void promise
-          .then((value) => sendResponse?.(value))
-          .catch((error) =>
-            sendResponse?.({
-              __tabberTestError: error instanceof Error ? error.message : String(error),
-            })
-          );
-        return true;
-      };
 
       if (testMessage.type === "tabber:test:diagnostics:start") {
         return respond(startExtensionDiagnostics(testMessage.runId));
@@ -1341,12 +1341,14 @@ export default defineBackground(() => {
     }
 
     if (type === "tabber:settings-updated") {
-      void configureYjsSyncFromSettings()
-        .then(async () => scheduleAutoUpdateForAllLinked("settings-updated"))
-        .catch((err) => {
-          console.warn("[Tabber] Failed to reconfigure sync:", err);
-        });
-      return;
+      return respond(
+        configureYjsSyncFromSettings()
+          .then(async () => scheduleAutoUpdateForAllLinked("settings-updated"))
+          .catch((err) => {
+            console.warn("[Tabber] Failed to reconfigure sync:", err);
+            throw err;
+          })
+      );
     }
 
     if (type === "tabber:db-materialized") {
@@ -1361,10 +1363,12 @@ export default defineBackground(() => {
           ? scheduleAutoUpdateForWorkspace(workspaceId, "db-materialized-workspace")
           : scheduleAutoUpdateForAllLinked("db-materialized-root");
 
-      void promise.catch((err) => {
-        console.warn("[Tabber] Failed to auto-update linked windows after materialize:", err);
-      });
-      return;
+      return respond(
+        promise.catch((err) => {
+          console.warn("[Tabber] Failed to auto-update linked windows after materialize:", err);
+          throw err;
+        })
+      );
     }
   });
 

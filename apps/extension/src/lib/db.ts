@@ -1742,14 +1742,36 @@ export async function applyTabGroupToWindow(
     await db.tabMappings.where("groupId").equals(groupId).delete();
   }
 
-  await syncWindowFromTabGroup(browserWindowId, groupId);
+  const needsReconcileSuppression = options.link && relinkWindow;
+  if (needsReconcileSuppression) {
+    await browser.runtime
+      .sendMessage({
+        type: "tabber:internal:reconcile-suppress",
+        windowId: browserWindowId,
+        durationMs: 15_000,
+      })
+      .catch(() => undefined);
+  }
 
-  if (options.link) {
-    if (relinkWindow) {
-      await unlinkWindowByBrowserId(browserWindowId);
+  try {
+    await syncWindowFromTabGroup(browserWindowId, groupId);
+
+    if (options.link) {
+      if (relinkWindow) {
+        await unlinkWindowByBrowserId(browserWindowId);
+      }
+      await setWindowMapping(groupId, browserWindowId, true);
+      await setSessionLinkedGroup(browserWindowId, groupId);
     }
-    await setWindowMapping(groupId, browserWindowId, true);
-    await setSessionLinkedGroup(browserWindowId, groupId);
+  } finally {
+    if (needsReconcileSuppression) {
+      await browser.runtime
+        .sendMessage({
+          type: "tabber:internal:reconcile-clear",
+          windowId: browserWindowId,
+        })
+        .catch(() => undefined);
+    }
   }
 }
 

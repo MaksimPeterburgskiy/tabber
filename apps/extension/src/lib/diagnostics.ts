@@ -3,6 +3,16 @@ import type { TabberDiagnosticsEventFields, TabberDiagnosticsSnapshot } from "@t
 const DIAGNOSTICS_STORAGE_KEY = "tabber:diagnostics";
 const MAX_EVENTS = 400;
 const TEST_HOOKS_ENABLED = import.meta.env.VITE_TABBER_ENABLE_TEST_HOOKS === "1";
+export const TABBER_INTERNAL_RECORD_DIAGNOSTIC_MESSAGE_TYPE = "tabber:internal:diagnostics:record";
+
+export type ExtensionDiagnosticEventInput =
+  Omit<TabberDiagnosticsEventFields, "component" | "runId" | "timestamp"> &
+  Partial<Pick<TabberDiagnosticsEventFields, "runId" | "timestamp">>;
+
+export interface TabberInternalRecordDiagnosticMessage {
+  type: typeof TABBER_INTERNAL_RECORD_DIAGNOSTIC_MESSAGE_TYPE;
+  event: ExtensionDiagnosticEventInput;
+}
 
 type StorageAreaLike = Pick<Browser.storage.StorageArea, "get" | "set">;
 
@@ -73,6 +83,10 @@ function bumpCounter(counters: Record<string, number>, key: string): void {
   counters[key] = (counters[key] ?? 0) + 1;
 }
 
+function isServiceWorkerContext(): boolean {
+  return typeof window === "undefined" && typeof document === "undefined";
+}
+
 async function updateSnapshot(
   updater: (snapshot: TabberDiagnosticsSnapshot) => TabberDiagnosticsSnapshot | Promise<TabberDiagnosticsSnapshot>
 ): Promise<void> {
@@ -110,10 +124,7 @@ export async function resetExtensionDiagnostics(): Promise<TabberDiagnosticsSnap
   });
 }
 
-export async function recordExtensionDiagnostic(
-  event: Omit<TabberDiagnosticsEventFields, "component" | "runId" | "timestamp"> &
-    Partial<Pick<TabberDiagnosticsEventFields, "runId" | "timestamp">>
-): Promise<void> {
+export async function recordExtensionDiagnosticLocally(event: ExtensionDiagnosticEventInput): Promise<void> {
   if (!TEST_HOOKS_ENABLED) return;
 
   await updateSnapshot((snapshot) => {
@@ -148,6 +159,25 @@ export async function recordExtensionDiagnostic(
       events,
     };
   });
+}
+
+export async function recordExtensionDiagnostic(event: ExtensionDiagnosticEventInput): Promise<void> {
+  if (!TEST_HOOKS_ENABLED) return;
+
+  if (isServiceWorkerContext()) {
+    await recordExtensionDiagnosticLocally(event);
+    return;
+  }
+
+  try {
+    await browser.runtime.sendMessage({
+      type: TABBER_INTERNAL_RECORD_DIAGNOSTIC_MESSAGE_TYPE,
+      event,
+    } satisfies TabberInternalRecordDiagnosticMessage);
+  } catch {
+    // Fall back to a local write when runtime messaging is unavailable.
+    await recordExtensionDiagnosticLocally(event);
+  }
 }
 
 export async function exportExtensionDiagnostics(): Promise<TabberDiagnosticsSnapshot> {

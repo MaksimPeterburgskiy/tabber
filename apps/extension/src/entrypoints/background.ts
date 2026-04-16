@@ -27,8 +27,11 @@ import {
   areExtensionTestHooksEnabled,
   exportExtensionDiagnostics,
   recordExtensionDiagnostic,
+  recordExtensionDiagnosticLocally,
   resetExtensionDiagnostics,
   startExtensionDiagnostics,
+  TABBER_INTERNAL_RECORD_DIAGNOSTIC_MESSAGE_TYPE,
+  type TabberInternalRecordDiagnosticMessage,
 } from "@/lib/diagnostics";
 import { clearTabberSyncOwnerLeaseForTests, startTabberSyncOwnerLease } from "@/lib/syncOwner";
 import { syncWindowFromTabGroup } from "@/lib/windowAutoUpdate";
@@ -89,6 +92,11 @@ type TabberTestMessage =
     }
   | { type: "tabber:test:state:export" }
   | { type: "tabber:test:idle:wait"; timeoutMs?: number };
+
+type TabberInternalMessage =
+  | TabberInternalRecordDiagnosticMessage
+  | { type: "tabber:internal:reconcile-suppress"; windowId: number; durationMs?: number }
+  | { type: "tabber:internal:reconcile-clear"; windowId: number };
 
 const ensurePinnedInWindowQueue = new Map<number, Promise<void>>();
 const dashboardTabIdByWindowId = new Map<number, number>();
@@ -642,6 +650,13 @@ async function restoreBackgroundRuntimeState(): Promise<void> {
 function suppressReconcileForWindow(windowId: number, durationMs: number): void {
   reconcileSuppressUntilMs.set(windowId, Date.now() + durationMs);
   persistBackgroundRuntimeStateSoon();
+  scheduleReconcileTimer(windowId);
+}
+
+function clearReconcileSuppressionForWindow(windowId: number): void {
+  if (!reconcileSuppressUntilMs.delete(windowId)) return;
+  persistBackgroundRuntimeStateSoon();
+  scheduleReconcileTimer(windowId);
 }
 
 function isReconcileSuppressedForWindow(windowId: number): boolean {
@@ -1235,6 +1250,33 @@ export default defineBackground(() => {
         );
       return true;
     };
+
+    if (areExtensionTestHooksEnabled() && type === TABBER_INTERNAL_RECORD_DIAGNOSTIC_MESSAGE_TYPE) {
+      const internalMessage = msg as TabberInternalRecordDiagnosticMessage;
+      return respond(
+        recordExtensionDiagnosticLocally(internalMessage.event).then(() => ({ ok: true }))
+      );
+    }
+
+    if (type === "tabber:internal:reconcile-suppress") {
+      const internalMessage = msg as Extract<TabberInternalMessage, { type: "tabber:internal:reconcile-suppress" }>;
+      return respond(
+        Promise.resolve().then(() => {
+          suppressReconcileForWindow(internalMessage.windowId, internalMessage.durationMs ?? 15_000);
+          return { ok: true };
+        })
+      );
+    }
+
+    if (type === "tabber:internal:reconcile-clear") {
+      const internalMessage = msg as Extract<TabberInternalMessage, { type: "tabber:internal:reconcile-clear" }>;
+      return respond(
+        Promise.resolve().then(() => {
+          clearReconcileSuppressionForWindow(internalMessage.windowId);
+          return { ok: true };
+        })
+      );
+    }
 
     if (areExtensionTestHooksEnabled() && typeof type === "string" && type.startsWith("tabber:test:")) {
       const testMessage = msg as TabberTestMessage;

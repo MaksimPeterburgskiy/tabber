@@ -134,17 +134,21 @@ async function stopManagedAndWait(processes: ManagedProcess[], timeoutMs = 5_000
     processes.map(
       (record) =>
         new Promise<void>((resolve) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const onExit = () => {
+            if (timer !== undefined) clearTimeout(timer);
+            resolve();
+          };
+
+          record.child.once("exit", onExit);
+
           if (record.child.exitCode !== null || record.child.signalCode !== null) {
+            record.child.off("exit", onExit);
             resolve();
             return;
           }
 
-          const onExit = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-
-          const timer = setTimeout(() => {
+          timer = setTimeout(() => {
             try {
               if (record.useProcessGroup && record.child.pid) {
                 process.kill(-record.child.pid, "SIGKILL");
@@ -155,8 +159,6 @@ async function stopManagedAndWait(processes: ManagedProcess[], timeoutMs = 5_000
               // ignore
             }
           }, timeoutMs);
-
-          record.child.once("exit", onExit);
         })
     )
   );

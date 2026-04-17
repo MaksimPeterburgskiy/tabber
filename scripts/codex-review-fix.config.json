@@ -1,9 +1,0 @@
-{
-  "reviewBaseRef": "origin/main",
-  "prBaseRef": "main",
-  "maxIterations": 10,
-  "checks": [
-    "pnpm typecheck",
-    "pnpm test:sync-baselines"
-  ]
-}

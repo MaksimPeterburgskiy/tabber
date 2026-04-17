@@ -67,8 +67,3 @@ command = "pnpm dev:worktree:pw"
 name = "Typecheck"
 icon = "test"
 command = "pnpm typecheck"
-
-[[actions]]
-name = "Review Fix Loop"
-icon = "tool"
-command = "pnpm codex:review-fix"

@@ -42,4 +42,3 @@ test-results/
 # Misc
 *.tgz
 .turbo/
-.ralph-loop/

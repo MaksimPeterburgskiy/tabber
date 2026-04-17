@@ -332,7 +332,8 @@ test("empty group link preserves empty saved group", async ({}, testInfo) => {
 
 test("restart reconnect bootstrap", async ({}, testInfo) => {
     const left = await harness.openSide("left", `${testInfo.title}-left`);
-    let right = await harness.openSide("right", `${testInfo.title}-right`);
+    const rightProfileName = `${testInfo.title}-right`;
+    let right = await harness.openSide("right", rightProfileName);
     try {
       const runId = `${harness.runId}-${sanitizeName(testInfo.title)}`;
       await Promise.all([startDiagnostics(left.page, runId), startDiagnostics(right.page, runId)]);
@@ -361,10 +362,19 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
         action: "add",
         url: "https://example.com/restarted",
       });
+      await waitIdle(left.page);
 
       const restartStartedAt = Date.now();
-      right = await harness.openSide("right", `${testInfo.title}-reopened`);
+      right = await harness.openSide("right", `${testInfo.title}-reopened`, {
+        copyProfileFromTestName: rightProfileName,
+      });
       await startDiagnostics(right.page, runId);
+      await waitIdle(right.page);
+      const leftStateBeforeRelink = await sendRuntimeMessage<any>(left.page, { type: "tabber:test:state:export" });
+      const rightStateBeforeRelink = await sendRuntimeMessage<any>(right.page, { type: "tabber:test:state:export" });
+      expect(tabsForGroup(rightStateBeforeRelink, leftLinked.group.id)).toEqual(
+        tabsForGroup(leftStateBeforeRelink, leftLinked.group.id)
+      );
       const rightLinked = await sendRuntimeMessage<{ windowId: number }>(right.page, {
         type: "tabber:test:fixture:link-window",
         groupId: leftLinked.group.id,
@@ -429,7 +439,10 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
     try {
       const runId = `${harness.runId}-${sanitizeName(testInfo.title)}`;
       await Promise.all([startDiagnostics(browsers.left.page, runId), startDiagnostics(browsers.right.page, runId)]);
+      await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
+      await Promise.all([resetDiagnostics(browsers.left.page), resetDiagnostics(browsers.right.page)]);
 
+      const mediumStartedAt = Date.now();
       const medium = await sendRuntimeMessage<{ workspaceId: string; groupIds: string[]; tabCount: number }>(
         browsers.left.page,
         {
@@ -441,7 +454,6 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       );
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
 
-      const mediumStartedAt = Date.now();
       const mediumLinked = await sendRuntimeMessage<{ windowId: number }>(browsers.right.page, {
         type: "tabber:test:fixture:link-window",
         groupId: medium.groupIds[0],
@@ -498,6 +510,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
 
       await Promise.all([resetDiagnostics(browsers.left.page), resetDiagnostics(browsers.right.page)]);
 
+      const heavyStartedAt = Date.now();
       const heavy = await sendRuntimeMessage<{ workspaceId: string; groupIds: string[]; tabCount: number }>(
         browsers.left.page,
         {
@@ -509,7 +522,6 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       );
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
 
-      const heavyStartedAt = Date.now();
       const heavyLinked = await sendRuntimeMessage<{ windowId: number }>(browsers.right.page, {
         type: "tabber:test:fixture:link-window",
         groupId: heavy.groupIds[0],

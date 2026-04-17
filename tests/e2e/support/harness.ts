@@ -27,7 +27,11 @@ type Phase4bHarness = {
   worktreeName: string;
   serverUrl: string;
   token: string;
-  openSide: (side: "left" | "right", testName: string) => Promise<BrowserHandle>;
+  openSide: (
+    side: "left" | "right",
+    testName: string,
+    options?: { copyProfileFromTestName?: string; resetProfile?: boolean }
+  ) => Promise<BrowserHandle>;
   withBrowsers: (
     testName: string
   ) => Promise<{
@@ -40,6 +44,10 @@ type Phase4bHarness = {
 
 function sanitize(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+function removePathIfExists(targetPath: string): void {
+  fs.rmSync(targetPath, { recursive: true, force: true });
 }
 
 async function waitForPortsToBeFree(
@@ -179,9 +187,7 @@ async function awaitReady(label: string, readiness: Promise<unknown>, record: Ma
   }
 }
 
-async function openDashboardPage(context: BrowserContext, extensionId: string): Promise<Page> {
-  const page = await context.newPage();
-  await page.goto(`chrome-extension://${extensionId}/dashboard.html`);
+async function initializeDashboardBridge(page: Page): Promise<void> {
   await page.waitForLoadState("domcontentloaded");
   await page.waitForFunction(
     () =>
@@ -224,7 +230,44 @@ async function openDashboardPage(context: BrowserContext, extensionId: string): 
         });
       });
   });
-  return page;
+}
+
+async function openDashboardPage(context: BrowserContext, extensionId: string): Promise<Page> {
+  const dashboardUrl = `chrome-extension://${extensionId}/dashboard.html`;
+  const extensionBaseUrl = `chrome-extension://${extensionId}/`;
+  const existingPages = context.pages();
+  const candidatePages = [
+    ...existingPages.filter((page) => page.url() === dashboardUrl),
+    ...existingPages.filter((page) => page.url() === "chrome-error://chromewebdata/"),
+    ...existingPages.filter((page) => page.url() === "about:blank"),
+    ...existingPages.filter((page) => {
+      const url = page.url();
+      return url.startsWith(extensionBaseUrl) && url !== dashboardUrl;
+    }),
+  ];
+
+  let lastError: unknown;
+  for (const page of candidatePages) {
+    try {
+      if (page.url() !== dashboardUrl) {
+        await page.goto(dashboardUrl);
+      }
+      await initializeDashboardBridge(page);
+      return page;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  const page = await context.newPage();
+  try {
+    await page.goto(dashboardUrl);
+    await initializeDashboardBridge(page);
+    return page;
+  } catch (error) {
+    await page.close().catch(() => {});
+    throw lastError ?? error;
+  }
 }
 
 export async function sendRuntimeMessage<T>(page: Page, message: unknown): Promise<T> {
@@ -293,6 +336,66 @@ async function createBrowser(buildDir: string, profileDir: string, label: string
     extensionId: launched.extensionId,
     worker: launched.serviceWorker,
   };
+}
+
+function isRetryablePersistentProfileLaunchError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    message.includes("Target page, context or browser has been closed") ||
+    message.includes("SingletonLock") ||
+    message.includes("File exists")
+  );
+}
+
+async function createBrowserWithRetry(buildDir: string, profileDir: string, label: string): Promise<{
+  context: BrowserContext;
+  extensionId: string;
+  worker: Worker;
+}> {
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    try {
+      return await createBrowser(buildDir, profileDir, label);
+    } catch (error) {
+      lastError = error;
+      if (attempt === 5 || !isRetryablePersistentProfileLaunchError(error)) {
+        throw error;
+      }
+
+      // Reusing a persistent Chromium profile can briefly fail while lock files are
+      // still being released from the previous session.
+      await new Promise((resolve) => setTimeout(resolve, attempt * 250));
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+function scrubCopiedProfile(profileDir: string): void {
+  const transientPaths = [
+    path.join(profileDir, "SingletonLock"),
+    path.join(profileDir, "SingletonSocket"),
+    path.join(profileDir, "SingletonCookie"),
+    path.join(profileDir, "GrShaderCache"),
+    path.join(profileDir, "GraphiteDawnCache"),
+    path.join(profileDir, "ShaderCache"),
+    path.join(profileDir, "Default", "LOCK"),
+    path.join(profileDir, "Default", "LOG"),
+    path.join(profileDir, "Default", "LOG.old"),
+    path.join(profileDir, "Default", "Cache"),
+    path.join(profileDir, "Default", "Code Cache"),
+    path.join(profileDir, "Default", "DawnGraphiteCache"),
+    path.join(profileDir, "Default", "DawnWebGPUCache"),
+    path.join(profileDir, "Default", "GPUCache"),
+    path.join(profileDir, "Default", "Service Worker"),
+    path.join(profileDir, "Default", "Session Storage"),
+    path.join(profileDir, "Default", "Sessions"),
+  ];
+
+  for (const transientPath of transientPaths) {
+    removePathIfExists(transientPath);
+  }
 }
 
 export async function startHarness(): Promise<Phase4bHarness & { close: () => Promise<void> }> {
@@ -373,29 +476,60 @@ export async function startHarness(): Promise<Phase4bHarness & { close: () => Pr
     throw new Error(`${error instanceof Error ? error.message : String(error)}\n\nAll process logs:\n${logs}`);
   }
 
-  async function openSide(side: "left" | "right", testName: string) {
+  async function openSide(
+    side: "left" | "right",
+    testName: string,
+    options?: { copyProfileFromTestName?: string; resetProfile?: boolean }
+  ) {
     const safeName = sanitize(testName);
     const profileDir = path.join(runtimeDir, "profiles", `${safeName}-${side}`);
-    fs.rmSync(profileDir, { recursive: true, force: true });
-    fs.mkdirSync(profileDir, { recursive: true });
-
-    const selected =
-      side === "left"
-        ? await createBrowser(pairPlan.primary.buildDir, profileDir, `${safeName}-left`)
-        : await createBrowser(pairPlan.secondary.buildDir, profileDir, `${safeName}-right`);
-    try {
-      const page = await openDashboardPage(selected.context, selected.extensionId);
-      return {
-        ...selected,
-        page,
-        close: async () => {
-          await selected.context.close();
-        },
-      };
-    } catch (error) {
-      await selected.context.close().catch(() => {});
-      throw error;
+    if (options?.resetProfile !== false) {
+      removePathIfExists(profileDir);
     }
+
+    if (options?.copyProfileFromTestName) {
+      const sourceSafeName = sanitize(options.copyProfileFromTestName);
+      const sourceProfileDir = path.join(runtimeDir, "profiles", `${sourceSafeName}-${side}`);
+      fs.cpSync(sourceProfileDir, profileDir, { recursive: true });
+      scrubCopiedProfile(profileDir);
+    } else {
+      fs.mkdirSync(profileDir, { recursive: true });
+    }
+
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      let selected:
+        | {
+            context: BrowserContext;
+            extensionId: string;
+            worker: Worker;
+          }
+        | undefined;
+      try {
+        selected =
+          side === "left"
+            ? await createBrowserWithRetry(pairPlan.primary.buildDir, profileDir, `${safeName}-left`)
+            : await createBrowserWithRetry(pairPlan.secondary.buildDir, profileDir, `${safeName}-right`);
+        const page = await openDashboardPage(selected.context, selected.extensionId);
+        return {
+          ...selected,
+          page,
+          close: async () => {
+            await selected.context.close();
+          },
+        };
+      } catch (error) {
+        lastError = error;
+        await selected?.context.close().catch(() => {});
+        if (attempt === 5 || !isRetryablePersistentProfileLaunchError(error)) {
+          throw error;
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, attempt * 250));
+      }
+    }
+
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
   return {

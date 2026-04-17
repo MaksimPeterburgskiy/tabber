@@ -600,6 +600,7 @@ test("concurrent edits", async ({}, testInfo) => {
           type: "tabber:test:window:mutate",
           windowId: leftLinked.windowId,
           action: "navigate",
+          syncStrategy: "entry",
           tabIndex: 0,
           url: "https://example.com/from-left",
         }),
@@ -607,6 +608,7 @@ test("concurrent edits", async ({}, testInfo) => {
           type: "tabber:test:window:mutate",
           windowId: rightLinked.windowId,
           action: "pin",
+          syncStrategy: "entry",
           tabIndex: 1,
           pinned: true,
         }),
@@ -625,8 +627,13 @@ test("concurrent edits", async ({}, testInfo) => {
 
       const convergedTabs = tabsForGroup(leftState, groupId);
       expect(convergedTabs).toEqual(tabsForGroup(rightState, groupId));
-      expect(convergedTabs.length).toBeGreaterThanOrEqual(2);
-      expect(convergedTabs.every((tab) => tab.url.length > 0)).toBe(true);
+      expect(convergedTabs).toHaveLength(2);
+      expect(convergedTabs).toEqual(
+        expect.arrayContaining([
+          { url: "https://example.com/from-left", pinned: false },
+          { url: "https://example.com/1/2", pinned: true },
+        ])
+      );
 
       const thresholds = scenario("concurrent-edits").thresholds;
       const metrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {

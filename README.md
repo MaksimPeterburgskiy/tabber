@@ -198,6 +198,16 @@ The committed `.vscode/tasks.json` exposes the same workflow through tasks:
 
 The committed `.vscode/launch.json` also includes Playwright-backed launch entries for the pair and server+pair flows.
 
+### Ralph-style Codex review/fix loop
+
+If you want a fresh-context review/fix loop on the current branch, use:
+
+```bash
+pnpm codex:review-fix
+```
+
+This script creates or reuses a draft PR for the current branch, reviews the full branch diff against `origin/main`, posts a GitHub PR comment for every finding, fixes those findings in a fresh Codex CLI pass, runs `pnpm typecheck` plus `pnpm test:sync-baselines`, creates one new commit per successful iteration, and stops only when review returns no actionable bugs. Runtime state is stored in `.ralph-loop/` and ignored by git.
+
 ## License
 
 MIT

@@ -1314,7 +1314,7 @@ export async function updateTabEntry(
   resolved.wsDoc.transact(() => {
     const { position: _position, ...rest } = updates as Partial<TabEntry>;
     yTabs.set(id, { ...existing, ...rest, id, createdAt: existing.createdAt, updatedAt: now() });
-  });
+  }, createLocalExplicitOrigin({ groupId: existing.groupId, reason: "update-tab-entry" }));
 }
 
 export async function deleteTabEntry(id: string): Promise<void> {
@@ -1805,12 +1805,15 @@ export async function applyTabGroupToWindow(
   }
 
   try {
+    if (options.link && relinkWindow) {
+      // Drop the old link before the fallible apply pass so a partial apply cannot be
+      // reconciled back into the previously linked group on the next tab event.
+      await unlinkWindowByBrowserId(browserWindowId);
+    }
+
     await syncWindowFromTabGroup(browserWindowId, groupId);
 
     if (options.link) {
-      if (relinkWindow) {
-        await unlinkWindowByBrowserId(browserWindowId);
-      }
       await setWindowMapping(groupId, browserWindowId, true);
       await setSessionLinkedGroup(browserWindowId, groupId);
     }

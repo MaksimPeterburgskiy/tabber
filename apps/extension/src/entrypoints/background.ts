@@ -11,6 +11,7 @@ import {
     getMaterializerDebugState,
     getAppSettings,
     getNextTabGroupName,
+    getTabEntriesForGroup,
     getTabGroup,
     getWindowMappingByBrowserId,
     linkWindowToTabGroup,
@@ -20,6 +21,7 @@ import {
     setYjsMaterializerActive,
     syncTabGroupFromWindow,
     unlinkWindowByBrowserId,
+    updateTabEntry,
     waitForMaterializerIdleForTests,
 } from "@/lib/db";
 import { subscribeDbInvalidated } from "@/lib/dbBroadcast";
@@ -85,11 +87,13 @@ type TabberTestMessage =
       type: "tabber:test:window:mutate";
       windowId: number;
       action: "add" | "navigate" | "pin" | "close" | "move";
+      syncStrategy?: "browser" | "entry";
       tabIndex?: number;
       url?: string;
       targetIndex?: number;
       pinned?: boolean;
     }
+  | { type: "tabber:test:window:tabs"; windowId: number }
   | { type: "tabber:test:state:export" }
   | { type: "tabber:test:idle:wait"; timeoutMs?: number };
 
@@ -1135,6 +1139,11 @@ async function mutateWindowForTest(message: Extract<TabberTestMessage, { type: "
   const tabs = (await browser.tabs.query({ windowId: message.windowId }))
     .filter((tab) => tab.id !== undefined && isSyncableUrl(tab.url))
     .sort((left, right) => (left.index ?? 0) - (right.index ?? 0));
+  const useEntrySync = message.syncStrategy === "entry";
+  const linkedGroup = useEntrySync ? await getWindowMappingByBrowserId(message.windowId) : undefined;
+  const linkedEntries =
+    linkedGroup?.isLinked ? await getTabEntriesForGroup(linkedGroup.groupId) : [];
+  const linkedEntry = linkedEntries[Math.max(0, Math.min(message.tabIndex ?? 0, Math.max(linkedEntries.length - 1, 0)))];
 
   if (message.action === "add") {
     await browser.tabs.create({
@@ -1151,6 +1160,13 @@ async function mutateWindowForTest(message: Extract<TabberTestMessage, { type: "
   }
 
   if (message.action === "navigate") {
+    if (linkedEntry) {
+      await updateTabEntry(linkedEntry.id, {
+        url: message.url ?? "https://example.com/navigated",
+      });
+      return;
+    }
+
     await browser.tabs.update(tab.id, {
       url: message.url ?? "https://example.com/navigated",
     });
@@ -1158,6 +1174,13 @@ async function mutateWindowForTest(message: Extract<TabberTestMessage, { type: "
   }
 
   if (message.action === "pin") {
+    if (linkedEntry) {
+      await updateTabEntry(linkedEntry.id, {
+        pinned: message.pinned ?? true,
+      });
+      return;
+    }
+
     await browser.tabs.update(tab.id, {
       pinned: message.pinned ?? true,
     });
@@ -1174,6 +1197,16 @@ async function mutateWindowForTest(message: Extract<TabberTestMessage, { type: "
       index: message.targetIndex ?? 0,
     });
   }
+}
+
+async function exportWindowTabsForTest(windowId: number): Promise<Array<{ url: string; pinned: boolean }>> {
+  return (await browser.tabs.query({ windowId }))
+    .filter((tab) => isSyncableUrl(tab.url))
+    .sort((left, right) => (left.index ?? 0) - (right.index ?? 0))
+    .map((tab) => ({
+      url: tab.url!,
+      pinned: tab.pinned ?? false,
+    }));
 }
 
 // Register the "Open Dashboard" context menu entry on the extension action.
@@ -1409,6 +1442,10 @@ export default defineBackground(() => {
 
       if (testMessage.type === "tabber:test:window:mutate") {
         return respond(mutateWindowForTest(testMessage).then(() => ({ ok: true })));
+      }
+
+      if (testMessage.type === "tabber:test:window:tabs") {
+        return respond(exportWindowTabsForTest(testMessage.windowId));
       }
 
       if (testMessage.type === "tabber:test:state:export") {

@@ -1046,6 +1046,14 @@ function shouldApplyMaterializedCause(cause: unknown): boolean {
   return (cause as { applyToLinkedWindows?: unknown }).applyToLinkedWindows === true;
 }
 
+let backgroundSyncOwnerLeaseController: Awaited<ReturnType<typeof startTabberSyncOwnerLease>> | null = null;
+
+async function stopBackgroundSyncOwnerLeaseForTests(): Promise<void> {
+  const controller = backgroundSyncOwnerLeaseController;
+  backgroundSyncOwnerLeaseController = null;
+  await controller?.stop().catch(() => undefined);
+}
+
 function getBackgroundIdleSnapshot(): {
   ownerActive: boolean;
   reconcilePending: number;
@@ -1235,7 +1243,7 @@ export default defineBackground(() => {
       },
     });
 
-    await startTabberSyncOwnerLease({
+    backgroundSyncOwnerLeaseController = await startTabberSyncOwnerLease({
       role: "background",
       onOwnershipChange: async (isOwner) => {
         await setBackgroundSyncOwnership(isOwner);
@@ -1306,7 +1314,9 @@ export default defineBackground(() => {
 
       if (testMessage.type === "tabber:test:fixture:reset-state") {
         return respond(
-          resetExtensionLocalStateForTests().then(async () => {
+          stopBackgroundSyncOwnerLeaseForTests()
+            .then(() => resetExtensionLocalStateForTests())
+            .then(async () => {
             await resetBackgroundRuntimeStateForTests();
             backgroundOwnsSync = false;
             await clearTabberSyncOwnerLeaseForTests();
@@ -1314,7 +1324,7 @@ export default defineBackground(() => {
             await resetExtensionDiagnostics();
             await configureYjsSyncFromSettings();
             return { ok: true };
-          })
+            })
         );
       }
 

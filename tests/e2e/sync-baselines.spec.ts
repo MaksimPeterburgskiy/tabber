@@ -131,6 +131,11 @@ async function captureScenarioDiagnostics(
   return snapshots.map((snapshot) => filterSnapshotToWindow(snapshot, startedAt, finishedAt));
 }
 
+async function captureScenarioServerMetrics(startedAt: number, finishedAt: number): Promise<TabberDiagnosticsSnapshot> {
+  const snapshot = (await harness.fetchServerMetrics()).metrics as TabberDiagnosticsSnapshot;
+  return filterSnapshotToWindow(snapshot, startedAt, finishedAt);
+}
+
 function assertScenarioThresholds(
   scenarioName: string,
   thresholds: TabberSyncBaselineThresholds | undefined,
@@ -240,7 +245,7 @@ test("two-profile convergence", async ({}, testInfo) => {
         sendRuntimeMessage<any>(browsers.left.page, { type: "tabber:test:state:export" }),
         sendRuntimeMessage<any>(browsers.right.page, { type: "tabber:test:state:export" }),
         captureScenarioDiagnostics([browsers.left.page, browsers.right.page], startedAt, finishedAt),
-        harness.fetchServerMetrics(),
+        captureScenarioServerMetrics(startedAt, finishedAt),
       ]);
       const [leftDiagnostics, rightDiagnostics] = diagnostics;
 
@@ -277,7 +282,7 @@ test("two-profile convergence", async ({}, testInfo) => {
           left: leftDiagnostics,
           right: rightDiagnostics,
         },
-        server: serverMetrics.metrics,
+        server: serverMetrics,
       });
     } finally {
       await browsers.close();
@@ -368,7 +373,7 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
         sendRuntimeMessage<any>(left.page, { type: "tabber:test:state:export" }),
         sendRuntimeMessage<any>(right.page, { type: "tabber:test:state:export" }),
         captureScenarioDiagnostics([left.page, right.page], restartStartedAt, finishedAt),
-        harness.fetchServerMetrics(),
+        captureScenarioServerMetrics(restartStartedAt, finishedAt),
       ]);
       const [leftDiagnostics, rightDiagnostics] = diagnostics;
 
@@ -404,7 +409,7 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
           left: leftDiagnostics,
           right: rightDiagnostics,
         },
-        server: serverMetrics.metrics,
+        server: serverMetrics,
       });
     } finally {
       await Promise.allSettled([left.close(), right.close()]);
@@ -439,7 +444,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       const mediumFinishedAt = Date.now();
       const [mediumDiagnostics, mediumServerMetrics] = await Promise.all([
         captureScenarioDiagnostics([browsers.left.page, browsers.right.page], mediumStartedAt, mediumFinishedAt),
-        harness.fetchServerMetrics(),
+        captureScenarioServerMetrics(mediumStartedAt, mediumFinishedAt),
       ]);
 
       const mediumThresholds = scenario("large-bootstrap-medium").thresholds;
@@ -471,7 +476,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
             left: mediumDiagnostics[0],
             right: mediumDiagnostics[1],
           },
-          server: mediumServerMetrics.metrics,
+          server: mediumServerMetrics,
         },
         { fileNameSuffix: "medium" }
       );
@@ -500,7 +505,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       const finishedAt = Date.now();
       const [diagnostics, heavyServerMetrics] = await Promise.all([
         captureScenarioDiagnostics([browsers.left.page, browsers.right.page], heavyStartedAt, finishedAt),
-        harness.fetchServerMetrics(),
+        captureScenarioServerMetrics(heavyStartedAt, finishedAt),
       ]);
       const [leftDiagnostics, rightDiagnostics] = diagnostics;
 
@@ -535,7 +540,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
             left: leftDiagnostics,
             right: rightDiagnostics,
           },
-          server: heavyServerMetrics.metrics,
+          server: heavyServerMetrics,
         },
         { fileNameSuffix: "heavy" }
       );
@@ -592,7 +597,7 @@ test("concurrent edits", async ({}, testInfo) => {
         sendRuntimeMessage<any>(browsers.left.page, { type: "tabber:test:state:export" }),
         sendRuntimeMessage<any>(browsers.right.page, { type: "tabber:test:state:export" }),
         captureScenarioDiagnostics([browsers.left.page, browsers.right.page], startedAt, finishedAt),
-        harness.fetchServerMetrics(),
+        captureScenarioServerMetrics(startedAt, finishedAt),
       ]);
       const [leftDiagnostics, rightDiagnostics] = diagnostics;
 
@@ -628,7 +633,7 @@ test("concurrent edits", async ({}, testInfo) => {
           left: leftDiagnostics,
           right: rightDiagnostics,
         },
-        server: serverMetrics.metrics,
+        server: serverMetrics,
       });
     } finally {
       await browsers.close();

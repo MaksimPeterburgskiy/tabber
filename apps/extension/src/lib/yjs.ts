@@ -518,6 +518,7 @@ export function getTabberSyncDebugState(): {
   syncStateInFlightDocs: string[];
   providerConnectingDocs: string[];
   providerConnectedDocs: string[];
+  providerPendingSyncDocs: string[];
   providerSyncedDocs: string[];
   lastActivityAt: number;
 } {
@@ -537,6 +538,9 @@ export function getTabberSyncDebugState(): {
       .filter((handle) => handle.wsProvider?.wsconnecting)
       .map((handle) => handle.docName),
     providerConnectedDocs: handles.filter((handle) => handle.wsProvider?.wsconnected).map((handle) => handle.docName),
+    providerPendingSyncDocs: handles
+      .filter((handle) => handle.wsProvider && handle.wsProvider.shouldConnect !== false && !handle.wsProvider.synced)
+      .map((handle) => handle.docName),
     providerSyncedDocs: handles.filter((handle) => handle.wsProvider?.synced).map((handle) => handle.docName),
     lastActivityAt: lastSyncActivityAt,
   };

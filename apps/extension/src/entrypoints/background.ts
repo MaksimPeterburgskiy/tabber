@@ -1350,6 +1350,10 @@ export default defineBackground(() => {
           createEmptyLinkedTabGroupInNewWindow({
             workspaceId: testMessage.workspaceId,
             groupName: testMessage.groupName,
+            reconcileSuppression: {
+              suppress: suppressReconcileForWindow,
+              clear: clearReconcileSuppressionForWindow,
+            },
           })
         );
       }
@@ -1360,7 +1364,13 @@ export default defineBackground(() => {
             const windowId = window?.id;
             if (!windowId) throw new Error("Failed to create browser window");
             await ensureSession(windowId);
-            await applyTabGroupToWindow(windowId, testMessage.groupId, { link: true });
+            await applyTabGroupToWindow(windowId, testMessage.groupId, {
+              link: true,
+              reconcileSuppression: {
+                suppress: suppressReconcileForWindow,
+                clear: clearReconcileSuppressionForWindow,
+              },
+            });
             return { windowId, groupId: testMessage.groupId };
           })
         );
@@ -1385,7 +1395,13 @@ export default defineBackground(() => {
       if (testMessage.type === "tabber:test:fixture:apply-link-window") {
         return respond(
           ensureSession(testMessage.windowId).then(async () => {
-            await applyTabGroupToWindow(testMessage.windowId, testMessage.groupId, { link: true });
+            await applyTabGroupToWindow(testMessage.windowId, testMessage.groupId, {
+              link: true,
+              reconcileSuppression: {
+                suppress: suppressReconcileForWindow,
+                clear: clearReconcileSuppressionForWindow,
+              },
+            });
             return { ok: true };
           })
         );

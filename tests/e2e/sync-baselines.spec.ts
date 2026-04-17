@@ -75,7 +75,7 @@ function filterSnapshotToWindow(
   return {
     ...snapshot,
     updatedAt: finishedAt,
-    droppedEvents: 0,
+    droppedEvents: snapshot.droppedEvents,
     counters,
     events,
   };

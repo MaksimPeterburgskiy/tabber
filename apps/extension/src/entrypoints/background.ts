@@ -177,6 +177,15 @@ async function resetBackgroundRuntimeStateForTests(): Promise<void> {
   autoUpdateRetryState.clear();
   reconcileStateByWindowId.clear();
 
+  if ("alarms" in browser) {
+    const alarms = await browser.alarms.getAll().catch(() => []);
+    await Promise.allSettled(
+      alarms
+        .filter((alarm) => parseEnsurePinnedAlarmWindowId(alarm.name) !== undefined)
+        .map((alarm) => browser.alarms.clear(alarm.name))
+    );
+  }
+
   await getSessionStorageArea().remove(BACKGROUND_RUNTIME_STATE_KEY).catch(() => undefined);
 }
 
@@ -1044,6 +1053,7 @@ function getBackgroundIdleSnapshot(): {
   autoUpdateActive: number;
   autoUpdateRetries: number;
   ensurePinnedQueued: number;
+  ensurePinnedRetries: number;
   materializer: ReturnType<typeof getMaterializerDebugState>;
   sync: ReturnType<typeof getTabberSyncDebugState>;
 } {
@@ -1061,6 +1071,7 @@ function getBackgroundIdleSnapshot(): {
     autoUpdateActive: autoUpdateActiveWindows.size,
     autoUpdateRetries: autoUpdateRetryState.size,
     ensurePinnedQueued: ensurePinnedInWindowQueue.size,
+    ensurePinnedRetries: ensurePinnedRetryState.size,
     materializer: getMaterializerDebugState(),
     sync: getTabberSyncDebugState(),
   };
@@ -1087,6 +1098,7 @@ async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typ
       snapshot.autoUpdateActive === 0 &&
       snapshot.autoUpdateRetries === 0 &&
       snapshot.ensurePinnedQueued === 0 &&
+      snapshot.ensurePinnedRetries === 0 &&
       !snapshot.materializer.pendingRoot &&
       !snapshot.materializer.pendingSettle &&
       snapshot.materializer.pendingWorkspaceIds.length === 0 &&

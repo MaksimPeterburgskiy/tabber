@@ -11,6 +11,7 @@ import {
     getMaterializerDebugState,
     getAppSettings,
     getNextTabGroupName,
+    getTabEntriesForGroup,
     getTabGroup,
     getWindowMappingByBrowserId,
     linkWindowToTabGroup,
@@ -20,6 +21,7 @@ import {
     setYjsMaterializerActive,
     syncTabGroupFromWindow,
     unlinkWindowByBrowserId,
+    updateTabEntry,
     waitForMaterializerIdleForTests,
 } from "@/lib/db";
 import { subscribeDbInvalidated } from "@/lib/dbBroadcast";
@@ -85,6 +87,7 @@ type TabberTestMessage =
       type: "tabber:test:window:mutate";
       windowId: number;
       action: "add" | "navigate" | "pin" | "close" | "move";
+      syncStrategy?: "browser" | "entry";
       tabIndex?: number;
       url?: string;
       targetIndex?: number;
@@ -1136,6 +1139,11 @@ async function mutateWindowForTest(message: Extract<TabberTestMessage, { type: "
   const tabs = (await browser.tabs.query({ windowId: message.windowId }))
     .filter((tab) => tab.id !== undefined && isSyncableUrl(tab.url))
     .sort((left, right) => (left.index ?? 0) - (right.index ?? 0));
+  const useEntrySync = message.syncStrategy === "entry";
+  const linkedGroup = useEntrySync ? await getWindowMappingByBrowserId(message.windowId) : undefined;
+  const linkedEntries =
+    linkedGroup?.isLinked ? await getTabEntriesForGroup(linkedGroup.groupId) : [];
+  const linkedEntry = linkedEntries[Math.max(0, Math.min(message.tabIndex ?? 0, Math.max(linkedEntries.length - 1, 0)))];
 
   if (message.action === "add") {
     await browser.tabs.create({
@@ -1152,6 +1160,13 @@ async function mutateWindowForTest(message: Extract<TabberTestMessage, { type: "
   }
 
   if (message.action === "navigate") {
+    if (linkedEntry) {
+      await updateTabEntry(linkedEntry.id, {
+        url: message.url ?? "https://example.com/navigated",
+      });
+      return;
+    }
+
     await browser.tabs.update(tab.id, {
       url: message.url ?? "https://example.com/navigated",
     });
@@ -1159,6 +1174,13 @@ async function mutateWindowForTest(message: Extract<TabberTestMessage, { type: "
   }
 
   if (message.action === "pin") {
+    if (linkedEntry) {
+      await updateTabEntry(linkedEntry.id, {
+        pinned: message.pinned ?? true,
+      });
+      return;
+    }
+
     await browser.tabs.update(tab.id, {
       pinned: message.pinned ?? true,
     });

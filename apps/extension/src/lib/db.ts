@@ -1795,22 +1795,12 @@ export async function applyTabGroupToWindow(
   }
 
   const tabEntries = await getTabEntriesForGroup(groupId);
-  if (tabEntries.length === 0) {
-    await db.tabMappings.where("groupId").equals(groupId).delete();
-  }
-
   const needsReconcileSuppression = options.link && relinkWindow;
   if (needsReconcileSuppression) {
     await notifyReconcileSuppression(browserWindowId, 15_000, options.reconcileSuppression);
   }
 
   try {
-    if (options.link && relinkWindow) {
-      // Drop the old link before the fallible apply pass so a partial apply cannot be
-      // reconciled back into the previously linked group on the next tab event.
-      await unlinkWindowByBrowserId(browserWindowId);
-    }
-
     await syncWindowFromTabGroup(browserWindowId, groupId);
 
     if (options.link) {

@@ -1047,10 +1047,12 @@ function shouldApplyMaterializedCause(cause: unknown): boolean {
 }
 
 let backgroundSyncOwnerLeaseController: Awaited<ReturnType<typeof startTabberSyncOwnerLease>> | null = null;
+let backgroundSyncOwnerLeaseSettled = false;
 
 async function stopBackgroundSyncOwnerLeaseForTests(): Promise<void> {
   const controller = backgroundSyncOwnerLeaseController;
   backgroundSyncOwnerLeaseController = null;
+  backgroundSyncOwnerLeaseSettled = true;
   await controller?.stop().catch(() => undefined);
 }
 
@@ -1100,6 +1102,7 @@ async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typ
     const syncQuiet =
       snapshot.sync.lastActivityAt <= Date.now() - TEST_IDLE_QUIESCENCE_MS;
     const isIdle =
+      backgroundSyncOwnerLeaseSettled &&
       snapshot.reconcilePending === 0 &&
       snapshot.reconcileRunning === 0 &&
       snapshot.autoUpdateActive === 0 &&
@@ -1207,6 +1210,7 @@ async function registerOpenDashboardContextMenu(): Promise<void> {
 // Background service worker entrypoint: registers listeners and bootstraps pinned dashboard + sync behavior.
 export default defineBackground(() => {
   console.log("[Tabber] Background service worker started");
+  backgroundSyncOwnerLeaseSettled = false;
 
   void (async () => {
     const startedAt = Date.now();
@@ -1249,7 +1253,9 @@ export default defineBackground(() => {
         await setBackgroundSyncOwnership(isOwner);
       },
     });
+    backgroundSyncOwnerLeaseSettled = true;
   })().catch((err) => {
+    backgroundSyncOwnerLeaseSettled = true;
     console.warn("[Tabber] Failed to bootstrap background sync:", err);
   });
 

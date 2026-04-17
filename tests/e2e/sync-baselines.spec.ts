@@ -93,10 +93,26 @@ function collectMeasuredMetrics(snapshots: TabberDiagnosticsSnapshot[], extraMet
       snapshot.events.filter((event) => event.operation === "apply.sync-window" && event.status === "success").length,
     0
   );
+  const remoteChangeCount = snapshots.reduce(
+    (count, snapshot) =>
+      count +
+      snapshot.events.filter((event) => {
+        if (event.status !== "success") return false;
+        if (event.operation === "sync.bootstrap") {
+          return event.noOp !== true;
+        }
+        return (
+          (event.operation === "materialize.workspace" || event.operation === "materialize.root") &&
+          event.cause === "remote"
+        );
+      }).length,
+    0
+  );
 
   const metrics: Record<string, number> = {
     ...extraMetrics,
-    maxApplyPassesPerRemoteChange: applyPasses,
+    maxApplyPassesPerRemoteChange:
+      remoteChangeCount > 0 ? applyPasses / remoteChangeCount : applyPasses,
   };
 
   if (reconcileDurations.length > 0) {

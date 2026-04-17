@@ -57,6 +57,63 @@ function notifyDbMaterialized(
   }
 }
 
+type ReconcileSuppressionControl = {
+  suppress: (windowId: number, durationMs: number) => Promise<void> | void;
+  clear: (windowId: number) => Promise<void> | void;
+};
+
+async function notifyReconcileSuppression(
+  windowId: number,
+  durationMs: number,
+  control?: ReconcileSuppressionControl
+): Promise<void> {
+  if (control) {
+    try {
+      await control.suppress(windowId, durationMs);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  try {
+    await browser.runtime
+      .sendMessage({
+        type: "tabber:internal:reconcile-suppress",
+        windowId,
+        durationMs,
+      })
+      .catch(() => undefined);
+  } catch {
+    // ignore
+  }
+}
+
+async function clearReconcileSuppression(
+  windowId: number,
+  control?: ReconcileSuppressionControl
+): Promise<void> {
+  if (control) {
+    try {
+      await control.clear(windowId);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  try {
+    await browser.runtime
+      .sendMessage({
+        type: "tabber:internal:reconcile-clear",
+        windowId,
+      })
+      .catch(() => undefined);
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Extended workspace with icon and archived status
  */
@@ -1721,7 +1778,7 @@ export async function openWorkspace(
 export async function applyTabGroupToWindow(
   browserWindowId: number,
   groupId: string,
-  options: { link?: boolean } = {}
+  options: { link?: boolean; reconcileSuppression?: ReconcileSuppressionControl } = {}
 ): Promise<void> {
   const group = await getTabGroup(groupId);
   if (!group) throw new Error(`Tab group not found: ${groupId}`);
@@ -1744,13 +1801,7 @@ export async function applyTabGroupToWindow(
 
   const needsReconcileSuppression = options.link && relinkWindow;
   if (needsReconcileSuppression) {
-    await browser.runtime
-      .sendMessage({
-        type: "tabber:internal:reconcile-suppress",
-        windowId: browserWindowId,
-        durationMs: 15_000,
-      })
-      .catch(() => undefined);
+    await notifyReconcileSuppression(browserWindowId, 15_000, options.reconcileSuppression);
   }
 
   try {
@@ -1765,12 +1816,7 @@ export async function applyTabGroupToWindow(
     }
   } finally {
     if (needsReconcileSuppression) {
-      await browser.runtime
-        .sendMessage({
-          type: "tabber:internal:reconcile-clear",
-          windowId: browserWindowId,
-        })
-        .catch(() => undefined);
+      await clearReconcileSuppression(browserWindowId, options.reconcileSuppression);
     }
   }
 }
@@ -1826,6 +1872,7 @@ export async function linkWindowToTabGroup(browserWindowId: number, groupId: str
 export async function createEmptyLinkedTabGroupInNewWindow(params: {
   workspaceId: string;
   groupName?: string;
+  reconcileSuppression?: ReconcileSuppressionControl;
 }): Promise<{ group: TabGroupRecord; windowId: number }> {
   const groupName = params.groupName ?? (await getNextTabGroupName());
   const group = await createTabGroup(params.workspaceId, groupName);
@@ -1834,7 +1881,10 @@ export async function createEmptyLinkedTabGroupInNewWindow(params: {
   const win = await browser.windows.create({ url: "about:blank", focused: true });
   if (!win?.id) throw new Error("Failed to create window");
 
-  await applyTabGroupToWindow(win.id, group.id, { link: true });
+  await applyTabGroupToWindow(win.id, group.id, {
+    link: true,
+    reconcileSuppression: params.reconcileSuppression,
+  });
 
   return { group, windowId: win.id };
 }

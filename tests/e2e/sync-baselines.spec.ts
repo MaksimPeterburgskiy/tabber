@@ -33,6 +33,10 @@ async function startDiagnostics(page: any, runId: string): Promise<void> {
   await sendRuntimeMessage(page, { type: "tabber:test:diagnostics:start", runId });
 }
 
+async function resetDiagnostics(page: any): Promise<void> {
+  await sendRuntimeMessage(page, { type: "tabber:test:diagnostics:reset" });
+}
+
 async function exportDiagnostics(page: any): Promise<TabberDiagnosticsSnapshot> {
   return sendRuntimeMessage(page, { type: "tabber:test:diagnostics:export" });
 }
@@ -49,6 +53,32 @@ function percentile(values: number[], p: number): number {
   const sorted = [...values].sort((left, right) => left - right);
   const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
   return sorted[index];
+}
+
+function filterSnapshotToWindow(
+  snapshot: TabberDiagnosticsSnapshot,
+  startedAt: number,
+  finishedAt: number
+): TabberDiagnosticsSnapshot {
+  const events = snapshot.events.filter(
+    (event) => event.timestamp >= startedAt && event.timestamp <= finishedAt
+  );
+  const counters: Record<string, number> = {};
+
+  for (const event of events) {
+    counters[`${event.operation}:${event.status}`] = (counters[`${event.operation}:${event.status}`] ?? 0) + 1;
+    if (event.noOp) {
+      counters[`${event.operation}:no-op`] = (counters[`${event.operation}:no-op`] ?? 0) + 1;
+    }
+  }
+
+  return {
+    ...snapshot,
+    updatedAt: finishedAt,
+    droppedEvents: 0,
+    counters,
+    events,
+  };
 }
 
 function collectMeasuredMetrics(snapshots: TabberDiagnosticsSnapshot[], extraMetrics: Record<string, number>) {
@@ -74,6 +104,15 @@ function collectMeasuredMetrics(snapshots: TabberDiagnosticsSnapshot[], extraMet
   }
 
   return metrics;
+}
+
+async function captureScenarioDiagnostics(
+  pages: any[],
+  startedAt: number,
+  finishedAt: number
+): Promise<TabberDiagnosticsSnapshot[]> {
+  const snapshots = await Promise.all(pages.map((page) => exportDiagnostics(page)));
+  return snapshots.map((snapshot) => filterSnapshotToWindow(snapshot, startedAt, finishedAt));
 }
 
 function assertScenarioThresholds(
@@ -180,13 +219,14 @@ test("two-profile convergence", async ({}, testInfo) => {
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
       const convergenceMs = Date.now() - startedAt;
 
-      const [leftState, rightState, leftDiagnostics, rightDiagnostics, serverMetrics] = await Promise.all([
+      const finishedAt = Date.now();
+      const [leftState, rightState, diagnostics, serverMetrics] = await Promise.all([
         sendRuntimeMessage<any>(browsers.left.page, { type: "tabber:test:state:export" }),
         sendRuntimeMessage<any>(browsers.right.page, { type: "tabber:test:state:export" }),
-        exportDiagnostics(browsers.left.page),
-        exportDiagnostics(browsers.right.page),
+        captureScenarioDiagnostics([browsers.left.page, browsers.right.page], startedAt, finishedAt),
         harness.fetchServerMetrics(),
       ]);
+      const [leftDiagnostics, rightDiagnostics] = diagnostics;
 
       expect(tabsForGroup(leftState, leftLinked.group.id)).toEqual(tabsForGroup(rightState, leftLinked.group.id));
       expect(tabsForGroup(rightState, leftLinked.group.id)).toEqual([
@@ -203,12 +243,12 @@ test("two-profile convergence", async ({}, testInfo) => {
       await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
-        recordedAt: Date.now(),
+        recordedAt: finishedAt,
         worktreeName: harness.worktreeName,
         scenario: {
           name: scenario("two-profile-convergence").name,
           startedAt,
-          finishedAt: Date.now(),
+          finishedAt,
           status: "passed",
           thresholds,
           metrics: {
@@ -307,13 +347,14 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
       await Promise.all([waitIdle(left.page), waitIdle(right.page)]);
       const reconnectVisibleMs = Date.now() - restartStartedAt;
 
-      const [leftState, rightState, leftDiagnostics, rightDiagnostics, serverMetrics] = await Promise.all([
+      const finishedAt = Date.now();
+      const [leftState, rightState, diagnostics, serverMetrics] = await Promise.all([
         sendRuntimeMessage<any>(left.page, { type: "tabber:test:state:export" }),
         sendRuntimeMessage<any>(right.page, { type: "tabber:test:state:export" }),
-        exportDiagnostics(left.page),
-        exportDiagnostics(right.page),
+        captureScenarioDiagnostics([left.page, right.page], restartStartedAt, finishedAt),
         harness.fetchServerMetrics(),
       ]);
+      const [leftDiagnostics, rightDiagnostics] = diagnostics;
 
       expect(tabsForGroup(leftState, leftLinked.group.id)).toEqual(tabsForGroup(rightState, leftLinked.group.id));
       expect(reconnectVisibleMs).toBeLessThanOrEqual(
@@ -329,12 +370,12 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
       await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
-        recordedAt: Date.now(),
+        recordedAt: finishedAt,
         worktreeName: harness.worktreeName,
         scenario: {
           name: scenario("restart-reconnect-bootstrap").name,
           startedAt: restartStartedAt,
-          finishedAt: Date.now(),
+          finishedAt,
           status: "passed",
           thresholds,
           metrics: {
@@ -369,15 +410,6 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
           tabsPerGroup: 2,
         }
       );
-      const heavy = await sendRuntimeMessage<{ workspaceId: string; groupIds: string[]; tabCount: number }>(
-        browsers.left.page,
-        {
-          type: "tabber:test:fixture:seed",
-          workspaceName: "sync-baselines-heavy",
-          groupCount: 200,
-          tabsPerGroup: 2,
-        }
-      );
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
 
       const mediumStartedAt = Date.now();
@@ -388,18 +420,17 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page, 30_000)]);
       const mediumReconnectVisibleMs = Date.now() - mediumStartedAt;
 
-      const mediumDiagnostics = await Promise.all([
-        exportDiagnostics(browsers.left.page),
-        exportDiagnostics(browsers.right.page),
+      const mediumFinishedAt = Date.now();
+      const [mediumDiagnostics, mediumServerMetrics] = await Promise.all([
+        captureScenarioDiagnostics([browsers.left.page, browsers.right.page], mediumStartedAt, mediumFinishedAt),
+        harness.fetchServerMetrics(),
       ]);
-      const mediumServerMetrics = await harness.fetchServerMetrics();
 
       const mediumThresholds = scenario("large-bootstrap-medium").thresholds;
       const mediumMetrics = collectMeasuredMetrics(mediumDiagnostics, {
         reconnectVisibleMs: mediumReconnectVisibleMs,
       });
       assertScenarioThresholds("large-bootstrap-medium", mediumThresholds, mediumMetrics);
-      const mediumFinishedAt = Date.now();
 
       await writeSyncBaselineArtifact(
         testInfo,
@@ -429,6 +460,19 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
         { fileNameSuffix: "medium" }
       );
 
+      await Promise.all([resetDiagnostics(browsers.left.page), resetDiagnostics(browsers.right.page)]);
+
+      const heavy = await sendRuntimeMessage<{ workspaceId: string; groupIds: string[]; tabCount: number }>(
+        browsers.left.page,
+        {
+          type: "tabber:test:fixture:seed",
+          workspaceName: "sync-baselines-heavy",
+          groupCount: 200,
+          tabsPerGroup: 2,
+        }
+      );
+      await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
+
       const heavyStartedAt = Date.now();
       await sendRuntimeMessage(browsers.right.page, {
         type: "tabber:test:fixture:link-window",
@@ -437,11 +481,12 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page, 30_000)]);
       const heavyReconnectVisibleMs = Date.now() - heavyStartedAt;
 
-      const [leftDiagnostics, rightDiagnostics, heavyServerMetrics] = await Promise.all([
-        exportDiagnostics(browsers.left.page),
-        exportDiagnostics(browsers.right.page),
+      const finishedAt = Date.now();
+      const [diagnostics, heavyServerMetrics] = await Promise.all([
+        captureScenarioDiagnostics([browsers.left.page, browsers.right.page], heavyStartedAt, finishedAt),
         harness.fetchServerMetrics(),
       ]);
+      const [leftDiagnostics, rightDiagnostics] = diagnostics;
 
       expect(medium.tabCount).toBe(100);
       expect(heavy.tabCount).toBe(400);
@@ -451,8 +496,6 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
         reconnectVisibleMs: heavyReconnectVisibleMs,
       });
       assertScenarioThresholds("large-bootstrap-heavy", heavyThresholds, heavyMetrics);
-      const finishedAt = Date.now();
-
       await writeSyncBaselineArtifact(
         testInfo,
         {
@@ -528,13 +571,14 @@ test("concurrent edits", async ({}, testInfo) => {
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
       const convergenceMs = Date.now() - startedAt;
 
-      const [leftState, rightState, leftDiagnostics, rightDiagnostics, serverMetrics] = await Promise.all([
+      const finishedAt = Date.now();
+      const [leftState, rightState, diagnostics, serverMetrics] = await Promise.all([
         sendRuntimeMessage<any>(browsers.left.page, { type: "tabber:test:state:export" }),
         sendRuntimeMessage<any>(browsers.right.page, { type: "tabber:test:state:export" }),
-        exportDiagnostics(browsers.left.page),
-        exportDiagnostics(browsers.right.page),
+        captureScenarioDiagnostics([browsers.left.page, browsers.right.page], startedAt, finishedAt),
         harness.fetchServerMetrics(),
       ]);
+      const [leftDiagnostics, rightDiagnostics] = diagnostics;
 
       const convergedTabs = tabsForGroup(leftState, groupId);
       expect(convergedTabs).toEqual(tabsForGroup(rightState, groupId));
@@ -550,12 +594,12 @@ test("concurrent edits", async ({}, testInfo) => {
       await writeSyncBaselineArtifact(testInfo, {
         schemaVersion: 1,
         runId,
-        recordedAt: Date.now(),
+        recordedAt: finishedAt,
         worktreeName: harness.worktreeName,
         scenario: {
           name: scenario("concurrent-edits").name,
           startedAt,
-          finishedAt: Date.now(),
+          finishedAt,
           status: "passed",
           thresholds,
           metrics: {

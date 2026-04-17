@@ -90,6 +90,7 @@ type TabberTestMessage =
       targetIndex?: number;
       pinned?: boolean;
     }
+  | { type: "tabber:test:window:tabs"; windowId: number }
   | { type: "tabber:test:state:export" }
   | { type: "tabber:test:idle:wait"; timeoutMs?: number };
 
@@ -1176,6 +1177,16 @@ async function mutateWindowForTest(message: Extract<TabberTestMessage, { type: "
   }
 }
 
+async function exportWindowTabsForTest(windowId: number): Promise<Array<{ url: string; pinned: boolean }>> {
+  return (await browser.tabs.query({ windowId }))
+    .filter((tab) => isSyncableUrl(tab.url))
+    .sort((left, right) => (left.index ?? 0) - (right.index ?? 0))
+    .map((tab) => ({
+      url: tab.url!,
+      pinned: tab.pinned ?? false,
+    }));
+}
+
 // Register the "Open Dashboard" context menu entry on the extension action.
 async function registerOpenDashboardContextMenu(): Promise<void> {
   try {
@@ -1409,6 +1420,10 @@ export default defineBackground(() => {
 
       if (testMessage.type === "tabber:test:window:mutate") {
         return respond(mutateWindowForTest(testMessage).then(() => ({ ok: true })));
+      }
+
+      if (testMessage.type === "tabber:test:window:tabs") {
+        return respond(exportWindowTabsForTest(testMessage.windowId));
       }
 
       if (testMessage.type === "tabber:test:state:export") {

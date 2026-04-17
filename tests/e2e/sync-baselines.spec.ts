@@ -45,6 +45,10 @@ async function waitIdle(page: any, timeoutMs = 15_000): Promise<void> {
   await sendRuntimeMessage(page, { type: "tabber:test:idle:wait", timeoutMs });
 }
 
+async function exportWindowTabs(page: any, windowId: number): Promise<Array<{ url: string; pinned: boolean }>> {
+  return sendRuntimeMessage(page, { type: "tabber:test:window:tabs", windowId });
+}
+
 function percentile(values: number[], p: number): number {
   if (values.length === 0) {
     throw new Error("Cannot calculate a percentile from an empty set of values.");
@@ -361,7 +365,7 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
       const restartStartedAt = Date.now();
       right = await harness.openSide("right", `${testInfo.title}-reopened`);
       await startDiagnostics(right.page, runId);
-      await sendRuntimeMessage(right.page, {
+      const rightLinked = await sendRuntimeMessage<{ windowId: number }>(right.page, {
         type: "tabber:test:fixture:link-window",
         groupId: leftLinked.group.id,
       });
@@ -369,15 +373,19 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
       const reconnectVisibleMs = Date.now() - restartStartedAt;
 
       const finishedAt = Date.now();
-      const [leftState, rightState, diagnostics, serverMetrics] = await Promise.all([
+      const [leftState, rightState, rightWindowTabs, diagnostics, serverMetrics] = await Promise.all([
         sendRuntimeMessage<any>(left.page, { type: "tabber:test:state:export" }),
         sendRuntimeMessage<any>(right.page, { type: "tabber:test:state:export" }),
+        exportWindowTabs(right.page, rightLinked.windowId),
         captureScenarioDiagnostics([left.page, right.page], restartStartedAt, finishedAt),
         captureScenarioServerMetrics(restartStartedAt, finishedAt),
       ]);
       const [leftDiagnostics, rightDiagnostics] = diagnostics;
+      const expectedTabs = tabsForGroup(leftState, leftLinked.group.id);
 
-      expect(tabsForGroup(leftState, leftLinked.group.id)).toEqual(tabsForGroup(rightState, leftLinked.group.id));
+      expect(expectedTabs).toEqual(tabsForGroup(rightState, leftLinked.group.id));
+      expect(expectedTabs).toContainEqual({ url: "https://example.com/restarted", pinned: false });
+      expect(rightWindowTabs).toEqual(expectedTabs);
       expect(reconnectVisibleMs).toBeLessThanOrEqual(
         scenario("restart-reconnect-bootstrap").thresholds?.reconnectVisibleMs ?? 5_000
       );
@@ -434,7 +442,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
 
       const mediumStartedAt = Date.now();
-      await sendRuntimeMessage(browsers.right.page, {
+      const mediumLinked = await sendRuntimeMessage<{ windowId: number }>(browsers.right.page, {
         type: "tabber:test:fixture:link-window",
         groupId: medium.groupIds[0],
       });
@@ -442,9 +450,16 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       const mediumReconnectVisibleMs = Date.now() - mediumStartedAt;
 
       const mediumFinishedAt = Date.now();
-      const [mediumDiagnostics, mediumServerMetrics] = await Promise.all([
+      const [mediumState, mediumWindowTabs, mediumDiagnostics, mediumServerMetrics] = await Promise.all([
+        sendRuntimeMessage<any>(browsers.right.page, { type: "tabber:test:state:export" }),
+        exportWindowTabs(browsers.right.page, mediumLinked.windowId),
         captureScenarioDiagnostics([browsers.left.page, browsers.right.page], mediumStartedAt, mediumFinishedAt),
         captureScenarioServerMetrics(mediumStartedAt, mediumFinishedAt),
+      ]);
+      expect(mediumWindowTabs).toEqual(tabsForGroup(mediumState, medium.groupIds[0]));
+      expect(mediumWindowTabs).toEqual([
+        { url: "https://example.com/1/1", pinned: false },
+        { url: "https://example.com/1/2", pinned: false },
       ]);
 
       const mediumThresholds = scenario("large-bootstrap-medium").thresholds;
@@ -495,7 +510,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       await Promise.all([waitIdle(browsers.left.page), waitIdle(browsers.right.page)]);
 
       const heavyStartedAt = Date.now();
-      await sendRuntimeMessage(browsers.right.page, {
+      const heavyLinked = await sendRuntimeMessage<{ windowId: number }>(browsers.right.page, {
         type: "tabber:test:fixture:link-window",
         groupId: heavy.groupIds[0],
       });
@@ -503,7 +518,9 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       const heavyReconnectVisibleMs = Date.now() - heavyStartedAt;
 
       const finishedAt = Date.now();
-      const [diagnostics, heavyServerMetrics] = await Promise.all([
+      const [heavyState, heavyWindowTabs, diagnostics, heavyServerMetrics] = await Promise.all([
+        sendRuntimeMessage<any>(browsers.right.page, { type: "tabber:test:state:export" }),
+        exportWindowTabs(browsers.right.page, heavyLinked.windowId),
         captureScenarioDiagnostics([browsers.left.page, browsers.right.page], heavyStartedAt, finishedAt),
         captureScenarioServerMetrics(heavyStartedAt, finishedAt),
       ]);
@@ -511,6 +528,11 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
 
       expect(medium.tabCount).toBe(100);
       expect(heavy.tabCount).toBe(400);
+      expect(heavyWindowTabs).toEqual(tabsForGroup(heavyState, heavy.groupIds[0]));
+      expect(heavyWindowTabs).toEqual([
+        { url: "https://example.com/1/1", pinned: false },
+        { url: "https://example.com/1/2", pinned: false },
+      ]);
 
       const heavyThresholds = scenario("large-bootstrap-heavy").thresholds;
       const heavyMetrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {

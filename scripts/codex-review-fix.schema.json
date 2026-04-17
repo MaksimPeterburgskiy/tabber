@@ -19,7 +19,10 @@
           "title",
           "body",
           "priority",
-          "file"
+          "confidence",
+          "file",
+          "startLine",
+          "endLine"
         ],
         "properties": {
           "title": {

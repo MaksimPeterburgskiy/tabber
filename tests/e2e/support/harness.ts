@@ -14,6 +14,11 @@ type ManagedProcess = {
   exited: Promise<never>;
 };
 
+type ManagedProcessCleanup = {
+  ports: number[];
+  records: ManagedProcess[];
+};
+
 type BrowserHandle = {
   context: BrowserContext;
   worker: Worker;
@@ -41,6 +46,9 @@ type Phase4bHarness = {
   }>;
   fetchServerMetrics: () => Promise<any>;
 };
+
+const activeManagedProcessCleanups = new Set<ManagedProcessCleanup>();
+let cleanupHooksInstalled = false;
 
 function sanitize(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
@@ -117,17 +125,18 @@ function spawnManaged(
       );
     });
   });
+  void exited.catch(() => undefined);
 
   return { child, useProcessGroup, label, stdout, stderr, exited };
 }
 
-function stopManaged(processes: ManagedProcess[]): void {
+function signalManagedProcesses(processes: ManagedProcess[], signal: NodeJS.Signals): void {
   for (const record of processes) {
     try {
       if (record.useProcessGroup && record.child.pid) {
-        process.kill(-record.child.pid, "SIGTERM");
+        process.kill(-record.child.pid, signal);
       } else {
-        record.child.kill("SIGTERM");
+        record.child.kill(signal);
       }
     } catch {
       // ignore
@@ -135,7 +144,46 @@ function stopManaged(processes: ManagedProcess[]): void {
   }
 }
 
-async function stopManagedAndWait(processes: ManagedProcess[], timeoutMs = 5_000): Promise<void> {
+function stopManaged(processes: ManagedProcess[]): void {
+  signalManagedProcesses(processes, "SIGTERM");
+}
+
+function forceStopManaged(processes: ManagedProcess[]): void {
+  signalManagedProcesses(processes, "SIGKILL");
+}
+
+function installCleanupHooks(): void {
+  if (cleanupHooksInstalled) return;
+  cleanupHooksInstalled = true;
+
+  const cleanupAllManagedProcesses = () => {
+    for (const cleanup of activeManagedProcessCleanups) {
+      const records = [...cleanup.records].reverse();
+      stopManaged(records);
+      forceStopManaged(records);
+    }
+  };
+
+  process.on("exit", cleanupAllManagedProcesses);
+  process.on("SIGINT", () => {
+    cleanupAllManagedProcesses();
+    process.exit(130);
+  });
+  process.on("SIGTERM", () => {
+    cleanupAllManagedProcesses();
+    process.exit(143);
+  });
+}
+
+async function stopManagedAndWait(
+  processes: ManagedProcess[],
+  options?: {
+    timeoutMs?: number;
+    checkPort?: (portValue: string) => Promise<string>;
+    ports?: number[];
+  }
+): Promise<void> {
+  const timeoutMs = options?.timeoutMs ?? 5_000;
   stopManaged(processes);
 
   await Promise.all(
@@ -158,11 +206,7 @@ async function stopManagedAndWait(processes: ManagedProcess[], timeoutMs = 5_000
 
           timer = setTimeout(() => {
             try {
-              if (record.useProcessGroup && record.child.pid) {
-                process.kill(-record.child.pid, "SIGKILL");
-              } else {
-                record.child.kill("SIGKILL");
-              }
+              forceStopManaged([record]);
             } catch {
               // ignore
             }
@@ -170,6 +214,10 @@ async function stopManagedAndWait(processes: ManagedProcess[], timeoutMs = 5_000
         })
     )
   );
+
+  if (options?.checkPort && options.ports && options.ports.length > 0) {
+    await waitForPortsToBeFree(options.checkPort, options.ports, timeoutMs);
+  }
 }
 
 function formatManagedProcess(record: ManagedProcess): string {
@@ -421,38 +469,45 @@ export async function startHarness(): Promise<Phase4bHarness & { close: () => Pr
   fs.rmSync(pairPlan.secondary.buildDir, { recursive: true, force: true });
 
   const processes: ManagedProcess[] = [];
-  const serverProcess = spawnManaged(
-    runtime.getPnpmCommand(),
-    ["exec", "tsx", "src/index.ts"],
-    {
-      cwd: path.join(ROOT_DIR, "apps/server"),
-      env: pairPlan.env,
-    },
-    "server"
-  );
-  processes.push(serverProcess);
-  const primaryProcess = spawnManaged(
-    runtime.getPnpmCommand(),
-    ["dev", "--", "--port", String(pairPlan.primary.port)],
-    {
-      cwd: path.join(ROOT_DIR, "apps/extension"),
-      env: pairPlan.primary.env,
-    },
-    "extension-a"
-  );
-  processes.push(primaryProcess);
-  const secondaryProcess = spawnManaged(
-    runtime.getPnpmCommand(),
-    ["dev", "--", "--port", String(pairPlan.secondary.port)],
-    {
-      cwd: path.join(ROOT_DIR, "apps/extension"),
-      env: pairPlan.secondary.env,
-    },
-    "extension-b"
-  );
-  processes.push(secondaryProcess);
+  const cleanup: ManagedProcessCleanup = {
+    ports: [pairPlan.info.serverPort, pairPlan.primary.port, pairPlan.secondary.port],
+    records: processes,
+  };
+  activeManagedProcessCleanups.add(cleanup);
+  installCleanupHooks();
 
   try {
+    const serverProcess = spawnManaged(
+      runtime.getPnpmCommand(),
+      ["exec", "tsx", "src/index.ts"],
+      {
+        cwd: path.join(ROOT_DIR, "apps/server"),
+        env: pairPlan.env,
+      },
+      "server"
+    );
+    processes.push(serverProcess);
+    const primaryProcess = spawnManaged(
+      runtime.getPnpmCommand(),
+      ["dev", "--", "--port", String(pairPlan.primary.port)],
+      {
+        cwd: path.join(ROOT_DIR, "apps/extension"),
+        env: pairPlan.primary.env,
+      },
+      "extension-a"
+    );
+    processes.push(primaryProcess);
+    const secondaryProcess = spawnManaged(
+      runtime.getPnpmCommand(),
+      ["dev", "--", "--port", String(pairPlan.secondary.port)],
+      {
+        cwd: path.join(ROOT_DIR, "apps/extension"),
+        env: pairPlan.secondary.env,
+      },
+      "extension-b"
+    );
+    processes.push(secondaryProcess);
+
     await awaitReady("server port", runtime.waitForPort(String(pairPlan.info.serverPort), 20_000), serverProcess);
     await awaitReady("extension-a port", runtime.waitForPort(String(pairPlan.primary.port), 20_000), primaryProcess);
     await awaitReady("extension-b port", runtime.waitForPort(String(pairPlan.secondary.port), 20_000), secondaryProcess);
@@ -467,7 +522,11 @@ export async function startHarness(): Promise<Phase4bHarness & { close: () => Pr
       secondaryProcess
     );
   } catch (error) {
-    await stopManagedAndWait([...processes].reverse());
+    await stopManagedAndWait([...processes].reverse(), {
+      checkPort: runtime.checkPort,
+      ports: cleanup.ports,
+    });
+    activeManagedProcessCleanups.delete(cleanup);
     const logs = processes
       .slice()
       .reverse()
@@ -574,7 +633,14 @@ export async function startHarness(): Promise<Phase4bHarness & { close: () => Pr
       return response.json();
     },
     async close() {
-      await stopManagedAndWait([...processes].reverse());
+      try {
+        await stopManagedAndWait([...processes].reverse(), {
+          checkPort: runtime.checkPort,
+          ports: cleanup.ports,
+        });
+      } finally {
+        activeManagedProcessCleanups.delete(cleanup);
+      }
     },
   };
 }

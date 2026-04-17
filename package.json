@@ -21,6 +21,8 @@
     "test:unit": "vitest run --config vitest.config.ts",
     "test:e2e": "cross-env TABBER_ENABLE_TEST_HOOKS=1 VITE_TABBER_ENABLE_TEST_HOOKS=1 playwright test -c playwright.config.ts",
     "test:sync-baselines": "pnpm test:unit && pnpm test:e2e",
+    "codex:review-fix": "node ./scripts/codex-review-fix.mjs",
+    "codex:review-fix:once": "node ./scripts/codex-review-fix.mjs --once",
     "typecheck": "turbo run typecheck",
     "worktree:init": "node ./scripts/worktree-env.mjs init",
     "worktree:env": "node ./scripts/worktree-env.mjs env",

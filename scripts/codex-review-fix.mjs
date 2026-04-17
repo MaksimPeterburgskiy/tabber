@@ -76,16 +76,31 @@ while (iteration < stopAfterIteration) {
   const findings = runReview({
     iteration,
     baseRef: reviewBaseRef,
+    pr,
+    headSha: headBeforeReview,
     outputPath: reviewOutputPath,
     model,
   });
+  const confirmedOutputPath = path.join(LOOP_DIR, `iteration-${iteration}-confirmed.json`);
+  const confirmed = runConfirm({
+    iteration,
+    baseRef: reviewBaseRef,
+    pr,
+    headSha: headBeforeReview,
+    reviewPath: reviewOutputPath,
+    outputPath: confirmedOutputPath,
+    model,
+  });
 
-  const signatures = findings.findings.map(signatureForFinding);
+  const signatures = confirmed.findings.map(signatureForFinding);
   const hasRepeatedSet =
     signatures.length > 0 && signatures.every((signature) => (state.findingCounts[signature] ?? 0) >= 1);
 
-  if (findings.findings.length === 0) {
-    postLoopComment(pr.number, renderNoFindingsComment(iteration, headBeforeReview, findings.summary));
+  if (confirmed.findings.length === 0) {
+    postLoopComment(
+      pr.number,
+      renderNoFindingsComment(iteration, headBeforeReview, confirmed.summary || findings.summary)
+    );
     state.nextIteration = iteration + 1;
     saveState(state);
     console.log("No actionable bugs found. Stopping.");
@@ -98,24 +113,27 @@ while (iteration < stopAfterIteration) {
       renderStopComment(
         iteration,
         "Review returned only previously repeated findings; stopping to avoid thrashing.",
-        findings
+        confirmed
       )
     );
     throw new Error("Loop stopped because the same finding set repeated.");
   }
 
-  for (const finding of findings.findings) {
-    postLoopComment(pr.number, renderFindingComment(iteration, finding));
+  const prFileMap = buildPrFileMap(pr.number);
+  for (const finding of confirmed.findings) {
+    postInlineFindingComment(pr, prFileMap, headBeforeReview, iteration, finding);
   }
   const nextFindingCounts = { ...state.findingCounts };
-  for (const finding of findings.findings) {
+  for (const finding of confirmed.findings) {
     const signature = signatureForFinding(finding);
     nextFindingCounts[signature] = (nextFindingCounts[signature] ?? 0) + 1;
   }
 
   runFix({
     iteration,
-    findingsPath: reviewOutputPath,
+    pr,
+    headSha: headBeforeReview,
+    findingsPath: confirmedOutputPath,
     model,
   });
 
@@ -136,12 +154,12 @@ while (iteration < stopAfterIteration) {
   }
 
   git(["add", "-A"]);
-  const commitMessage = `ralph loop iteration ${iteration}: fix ${findings.findings.length} finding${findings.findings.length === 1 ? "" : "s"}`;
+  const commitMessage = `ralph loop iteration ${iteration}: fix ${confirmed.findings.length} finding${confirmed.findings.length === 1 ? "" : "s"}`;
   git(["commit", "-m", commitMessage]);
   git(["push", "-u", "origin", currentBranch]);
 
   const headAfterCommit = git(["rev-parse", "HEAD"]);
-  postLoopComment(pr.number, renderSuccessComment(iteration, headAfterCommit, findings));
+  postLoopComment(pr.number, renderSuccessComment(iteration, headAfterCommit, confirmed));
 
   state.findingCounts = nextFindingCounts;
   state.nextIteration = iteration + 1;
@@ -194,7 +212,7 @@ function ensurePullRequest({ branch, base, create }) {
     "--state",
     "open",
     "--json",
-    "number,url,baseRefName",
+    "number,url,baseRefName,headRefOid",
   ]);
 
   if (Array.isArray(existing) && existing.length > 0) {
@@ -255,7 +273,7 @@ function ensurePullRequest({ branch, base, create }) {
     "view",
     createdUrl,
     "--json",
-    "number,url,baseRefName",
+    "number,url,baseRefName,headRefOid",
   ]);
 
   if (created.baseRefName !== base) {
@@ -308,9 +326,10 @@ function saveState(state) {
   fs.writeFileSync(STATE_PATH, `${JSON.stringify(state, null, 2)}\n`);
 }
 
-function runReview({ iteration, baseRef, outputPath, model }) {
+function runReview({ iteration, baseRef, pr, headSha, outputPath, model }) {
   const prompt = [
-    `Review the current branch against ${baseRef}.`,
+    `Review the current PR changeset: PR #${pr.number} (${pr.url}), head ${headSha}, against ${baseRef}.`,
+    "Focus only on issues introduced or exposed by this PR changeset.",
     "Focus only on real, actionable correctness issues:",
     "- data loss or state corruption",
     "- race conditions or flaky async behavior",
@@ -333,12 +352,31 @@ function runReview({ iteration, baseRef, outputPath, model }) {
   return JSON.parse(fs.readFileSync(outputPath, "utf8"));
 }
 
-function runFix({ iteration, findingsPath, model }) {
+function runConfirm({ iteration, baseRef, pr, headSha, reviewPath, outputPath, model }) {
   const prompt = [
-    `Fix the review findings listed in ${path.relative(ROOT_DIR, findingsPath)}.`,
+    `Independently validate the review findings in ${path.relative(ROOT_DIR, reviewPath)} against the current PR changeset PR #${pr.number} (${pr.url}), head ${headSha}, against ${baseRef}.`,
+    "Do not assume the prior reviewer is correct.",
+    "Keep only findings you independently verify as real and actionable in the current code.",
+    "Return only JSON matching the provided schema.",
+    "If none survive validation, return an empty findings array.",
+  ].join("\n");
+
+  const args = ["exec", "--dangerously-bypass-approvals-and-sandbox", "--cd", ROOT_DIR];
+  if (model) args.push("--model", model);
+  args.push("--output-schema", SCHEMA_PATH, "--output-last-message", outputPath, prompt);
+
+  runInteractive("codex", args, { label: `confirm iteration ${iteration}` });
+
+  return JSON.parse(fs.readFileSync(outputPath, "utf8"));
+}
+
+function runFix({ iteration, pr, headSha, findingsPath, model }) {
+  const prompt = [
+    `Fix the independently confirmed review findings listed in ${path.relative(ROOT_DIR, findingsPath)} for the current PR changeset PR #${pr.number} (${pr.url}), head ${headSha}.`,
     "Treat those findings as the full scope for this iteration.",
     "Do not create commits, push, open pull requests, or post GitHub comments.",
     "Do not rerun the outer review loop.",
+    "Re-validate each confirmed finding against the current code before editing, and skip any item you conclude is not real.",
     "Make the smallest correct code changes that address the findings.",
     "You may run local repository commands and tests as needed to implement the fixes.",
   ].join("\n");
@@ -398,6 +436,28 @@ function ghJson(args) {
   return JSON.parse(runCapture("gh", args));
 }
 
+function ghApiJson(method, endpoint, payload) {
+  const args = ["api", endpoint, "--method", method];
+  let payloadPath;
+
+  if (payload !== undefined) {
+    payloadPath = path.join(LOOP_DIR, `gh-payload-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+    fs.writeFileSync(payloadPath, JSON.stringify(payload));
+    args.push("--input", payloadPath);
+  }
+
+  try {
+    return JSON.parse(runCapture("gh", args));
+  } finally {
+    if (payloadPath) fs.rmSync(payloadPath, { force: true });
+  }
+}
+
+function buildPrFileMap(prNumber) {
+  const files = ghApiJson("GET", `repos/${repoName}/pulls/${prNumber}/files?per_page=100`);
+  return new Map(files.map((file) => [file.filename, file]));
+}
+
 function signatureForFinding(finding) {
   return [
     finding.priority,
@@ -414,7 +474,73 @@ function postLoopComment(prNumber, body) {
   runCapture("gh", ["pr", "comment", String(prNumber), "--body-file", bodyPath]);
 }
 
-function renderFindingComment(iteration, finding) {
+function resolveInlineCommentLine(file, requestedLine) {
+  const patch = file.patch;
+  if (typeof patch !== "string" || patch.length === 0) {
+    throw new Error(`PR file ${file.filename} has no patch; cannot create an inline review comment`);
+  }
+
+  const visibleRightLines = [];
+  let rightLine = null;
+
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("@@")) {
+      const match = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (!match) continue;
+      rightLine = Number.parseInt(match[1], 10);
+      continue;
+    }
+    if (rightLine === null) continue;
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      visibleRightLines.push(rightLine);
+      rightLine += 1;
+      continue;
+    }
+    if (line.startsWith(" ") || line === "") {
+      visibleRightLines.push(rightLine);
+      rightLine += 1;
+      continue;
+    }
+    if (line.startsWith("-") && !line.startsWith("---")) {
+      continue;
+    }
+  }
+
+  if (visibleRightLines.length === 0) {
+    throw new Error(`Could not locate any right-side diff lines for ${file.filename}`);
+  }
+
+  if (visibleRightLines.includes(requestedLine)) {
+    return requestedLine;
+  }
+
+  return visibleRightLines.reduce((best, candidate) =>
+    Math.abs(candidate - requestedLine) < Math.abs(best - requestedLine) ? candidate : best
+  );
+}
+
+function postInlineFindingComment(pr, prFileMap, headSha, iteration, finding) {
+  const file = prFileMap.get(finding.file);
+  if (!file) {
+    throw new Error(`Finding file ${finding.file} is not part of PR #${pr.number}`);
+  }
+
+  const requestedLine = finding.startLine ?? finding.endLine;
+  if (typeof requestedLine !== "number") {
+    throw new Error(`Finding ${finding.title} is missing a line number for inline review comment creation`);
+  }
+
+  const line = resolveInlineCommentLine(file, requestedLine);
+  ghApiJson("POST", `repos/${repoName}/pulls/${pr.number}/comments`, {
+    body: renderInlineFindingComment(iteration, finding, line, requestedLine),
+    commit_id: headSha,
+    path: file.filename,
+    side: "RIGHT",
+    line,
+  });
+}
+
+function renderInlineFindingComment(iteration, finding, line, requestedLine) {
   const lineSuffix =
     typeof finding.startLine === "number"
       ? `:${finding.startLine}${typeof finding.endLine === "number" ? `-${finding.endLine}` : ""}`
@@ -423,11 +549,12 @@ function renderFindingComment(iteration, finding) {
     typeof finding.confidence === "number" ? `\nConfidence: ${finding.confidence.toFixed(2)}` : "";
 
   return [
-    `<!-- ralph-loop:finding iteration=${iteration} signature=${signatureForFinding(finding)} -->`,
+    `<!-- ralph-loop:inline iteration=${iteration} signature=${signatureForFinding(finding)} -->`,
     `**Ralph loop iteration ${iteration} found a P${finding.priority} bug**`,
     "",
     `Title: ${finding.title}`,
-    `File: \`${finding.file}${lineSuffix}\`${confidence}`,
+    `File: \`${finding.file}${lineSuffix}\``,
+    `PR diff line: \`${line}\`${line !== requestedLine ? ` (nearest commentable line to requested line ${requestedLine})` : ""}${confidence}`,
     "",
     finding.body.trim(),
   ].join("\n");

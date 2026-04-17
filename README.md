@@ -206,7 +206,7 @@ If you want a fresh-context review/fix loop on the current branch, use:
 pnpm codex:review-fix
 ```
 
-This script creates or reuses a draft PR for the current branch, reviews the full branch diff against `origin/main`, posts a GitHub PR comment for every finding, fixes those findings in a fresh Codex CLI pass, runs `pnpm typecheck` plus `pnpm test:sync-baselines`, creates one new commit per successful iteration, and stops only when review returns no actionable bugs. Runtime state is stored in `.ralph-loop/` and ignored by git.
+This script creates or reuses a draft PR for the current branch, reviews the current PR changeset against `origin/main`, re-validates the findings in a second fresh Codex CLI pass, posts inline GitHub PR review comments for the confirmed bugs, fixes those findings in another fresh Codex CLI pass, runs `pnpm typecheck` plus `pnpm test:sync-baselines`, creates one new commit per successful iteration, and stops only when review returns no actionable bugs. Runtime state is stored in `.ralph-loop/` and ignored by git.
 
 ## License
 

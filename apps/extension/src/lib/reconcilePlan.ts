@@ -145,13 +145,19 @@ export function planTabGroupReconcile(params: {
     });
   }
 
+  const nextSet = new Set(nextTabEntryIds);
+
   const closedEntryIds = params.existingMappings
-    .filter((mapping) => previousOrderSet.has(mapping.tabEntryId) && !currentBrowserTabIds.has(mapping.browserTabId))
+    .filter(
+      (mapping) =>
+        previousOrderSet.has(mapping.tabEntryId) &&
+        !currentBrowserTabIds.has(mapping.browserTabId) &&
+        !nextSet.has(mapping.tabEntryId)
+    )
     .map((mapping) => mapping.tabEntryId)
     .filter((id) => params.previousEntriesById.has(id));
   const closedSet = new Set(closedEntryIds);
 
-  const nextSet = new Set(nextTabEntryIds);
   const nextOrder = [
     ...nextTabEntryIds,
     ...params.previousOrder.filter(
@@ -162,7 +168,11 @@ export function planTabGroupReconcile(params: {
   const removedEntryIds = Array.from(
     new Set(
       params.existingMappings
-        .filter((mapping) => !currentBrowserTabIds.has(mapping.browserTabId) || closedSet.has(mapping.tabEntryId))
+        .filter(
+          (mapping) =>
+            (!currentBrowserTabIds.has(mapping.browserTabId) && !nextSet.has(mapping.tabEntryId)) ||
+            closedSet.has(mapping.tabEntryId)
+        )
         .concat(
           params.existingMappings.filter(
             (mapping) =>

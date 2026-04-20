@@ -110,4 +110,45 @@ describe("planTabGroupReconcile", () => {
     ]);
     expect(plan.removedEntryIds).toEqual(["stale-entry"]);
   });
+
+  it("does not delete a reused entry when a closed tab is replaced by a new tab with the same url", () => {
+    const plan = planTabGroupReconcile({
+      browserTabs: [
+        {
+          browserTabId: 2,
+          url: "https://example.com/a",
+          title: "A (new tab)",
+          pinned: false,
+        },
+      ],
+      previousOrder: ["entry-a"],
+      previousEntriesById: new Map([
+        [
+          "entry-a",
+          {
+            id: "entry-a",
+            groupId: "group-1",
+            url: "https://example.com/a",
+            title: "A",
+            createdAt: 1,
+          },
+        ],
+      ]),
+      existingMappings: [{ tabEntryId: "entry-a", browserTabId: 1, groupId: "group-1" }],
+      groupId: "group-1",
+      timestamp: 10,
+      generateId: () => "generated",
+    });
+
+    expect(plan.nextOrder).toEqual(["entry-a"]);
+    expect(plan.mappingPuts).toEqual([
+      {
+        tabEntryId: "entry-a",
+        browserTabId: 2,
+        groupId: "group-1",
+      },
+    ]);
+    expect(plan.closedEntryIds).toEqual([]);
+    expect(plan.removedEntryIds).toEqual([]);
+  });
 });

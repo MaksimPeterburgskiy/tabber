@@ -13,18 +13,19 @@ export function selectBootstrapUpdate(
   latestUpdate: Uint8Array | null,
   stateVectorBase64?: string
 ): BootstrapSelectionResult {
+  const requestedDiff = typeof stateVectorBase64 === "string" && stateVectorBase64.length > 0;
+
   if (!latestUpdate || latestUpdate.length === 0) {
     return {
       mode: "empty",
       invalidStateVector: false,
-      requestedDiff: false,
+      requestedDiff,
       fullBytes: 0,
       returnedBytes: 0,
       update: null,
     };
   }
 
-  const requestedDiff = typeof stateVectorBase64 === "string" && stateVectorBase64.length > 0;
   let invalidStateVector = false;
   let update = latestUpdate;
   let mode: BootstrapSelectionResult["mode"] = "full";

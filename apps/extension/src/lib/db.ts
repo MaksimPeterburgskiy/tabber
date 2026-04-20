@@ -58,13 +58,15 @@ function notifyDbMaterialized(
 }
 
 type ReconcileSuppressionControl = {
-  suppress: (windowId: number, durationMs: number) => Promise<void> | void;
+  suppress: (windowId: number, durationMs?: number) => Promise<void> | void;
   clear: (windowId: number) => Promise<void> | void;
 };
 
+const RELINK_RECONCILE_SUPPRESSION_TAIL_MS = 300;
+
 async function notifyReconcileSuppression(
   windowId: number,
-  durationMs: number,
+  durationMs?: number,
   control?: ReconcileSuppressionControl
 ): Promise<void> {
   if (control) {
@@ -82,31 +84,6 @@ async function notifyReconcileSuppression(
         type: "tabber:internal:reconcile-suppress",
         windowId,
         durationMs,
-      })
-      .catch(() => undefined);
-  } catch {
-    // ignore
-  }
-}
-
-async function clearReconcileSuppression(
-  windowId: number,
-  control?: ReconcileSuppressionControl
-): Promise<void> {
-  if (control) {
-    try {
-      await control.clear(windowId);
-    } catch {
-      // ignore
-    }
-    return;
-  }
-
-  try {
-    await browser.runtime
-      .sendMessage({
-        type: "tabber:internal:reconcile-clear",
-        windowId,
       })
       .catch(() => undefined);
   } catch {
@@ -1794,10 +1771,9 @@ export async function applyTabGroupToWindow(
     relinkWindow = existingForWindow.some((mapping) => mapping.groupId !== groupId);
   }
 
-  const tabEntries = await getTabEntriesForGroup(groupId);
   const needsReconcileSuppression = options.link && relinkWindow;
   if (needsReconcileSuppression) {
-    await notifyReconcileSuppression(browserWindowId, 15_000, options.reconcileSuppression);
+    await notifyReconcileSuppression(browserWindowId, undefined, options.reconcileSuppression);
   }
 
   try {
@@ -1809,7 +1785,11 @@ export async function applyTabGroupToWindow(
     }
   } finally {
     if (needsReconcileSuppression) {
-      await clearReconcileSuppression(browserWindowId, options.reconcileSuppression);
+      await notifyReconcileSuppression(
+        browserWindowId,
+        RELINK_RECONCILE_SUPPRESSION_TAIL_MS,
+        options.reconcileSuppression
+      );
     }
   }
 }

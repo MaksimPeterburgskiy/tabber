@@ -17,6 +17,13 @@ const scenarioDefinitions = JSON.parse(
 ) as TabberSyncBaselineScenarioDefinition[];
 let harness: Awaited<ReturnType<typeof startHarness>>;
 
+interface BackgroundIdleSnapshot {
+  ownerActive: boolean;
+  sync: {
+    ownerActive: boolean;
+  };
+}
+
 function scenario(name: string): TabberSyncBaselineScenarioDefinition {
   const found = scenarioDefinitions.find((entry) => entry.name === name);
   if (!found) throw new Error(`Missing scenario definition: ${name}`);
@@ -42,8 +49,8 @@ async function exportDiagnostics(page: any): Promise<TabberDiagnosticsSnapshot> 
   return sendRuntimeMessage(page, { type: "tabber:test:diagnostics:export" });
 }
 
-async function waitIdle(page: any, timeoutMs = 15_000): Promise<void> {
-  await sendRuntimeMessage(page, { type: "tabber:test:idle:wait", timeoutMs });
+async function waitIdle(page: any, timeoutMs = 15_000): Promise<BackgroundIdleSnapshot> {
+  return sendRuntimeMessage<BackgroundIdleSnapshot>(page, { type: "tabber:test:idle:wait", timeoutMs });
 }
 
 async function exportWindowTabs(page: any, windowId: number): Promise<Array<{ url: string; pinned: boolean }>> {
@@ -93,7 +100,9 @@ test("idle wait after reset without owner", async ({}, testInfo) => {
   const left = await harness.openSide("left", testInfo.title);
   try {
     await sendRuntimeMessage(left.page, { type: "tabber:test:fixture:reset-state" });
-    await waitIdle(left.page, 5_000);
+    const idle = await waitIdle(left.page, 5_000);
+    expect(idle.ownerActive).toBe(false);
+    expect(idle.sync.ownerActive).toBe(false);
   } finally {
     await left.close();
   }

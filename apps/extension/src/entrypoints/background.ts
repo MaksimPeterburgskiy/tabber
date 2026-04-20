@@ -1091,12 +1091,17 @@ function shouldApplyMaterializedCause(cause: unknown): boolean {
 
 let backgroundSyncOwnerLeaseController: Awaited<ReturnType<typeof startTabberSyncOwnerLease>> | null = null;
 let backgroundSyncOwnerLeaseSettled = false;
+let backgroundSyncOwnerLeaseStartVersion = 0;
+let backgroundSyncOwnerLeaseBootstrapPromise: Promise<void> | null = null;
 
 async function stopBackgroundSyncOwnerLeaseForTests(): Promise<void> {
+  backgroundSyncOwnerLeaseStartVersion += 1;
   const controller = backgroundSyncOwnerLeaseController;
   backgroundSyncOwnerLeaseController = null;
-  backgroundSyncOwnerLeaseSettled = true;
+  backgroundSyncOwnerLeaseSettled = false;
   await controller?.stop().catch(() => undefined);
+  await backgroundSyncOwnerLeaseBootstrapPromise?.catch(() => undefined);
+  backgroundSyncOwnerLeaseSettled = true;
 }
 
 function getBackgroundIdleSnapshot(): {
@@ -1283,8 +1288,9 @@ async function registerOpenDashboardContextMenu(): Promise<void> {
 export default defineBackground(() => {
   console.log("[Tabber] Background service worker started");
   backgroundSyncOwnerLeaseSettled = false;
+  const backgroundSyncOwnerLeaseVersion = backgroundSyncOwnerLeaseStartVersion;
 
-  void (async () => {
+  const bootstrapPromise = (async () => {
     const startedAt = Date.now();
     const bootstrapSteps = [
       {
@@ -1319,17 +1325,34 @@ export default defineBackground(() => {
       },
     });
 
-    backgroundSyncOwnerLeaseController = await startTabberSyncOwnerLease({
+    if (backgroundSyncOwnerLeaseVersion !== backgroundSyncOwnerLeaseStartVersion) return;
+
+    const controller = await startTabberSyncOwnerLease({
       role: "background",
       onOwnershipChange: async (isOwner) => {
         await setBackgroundSyncOwnership(isOwner);
       },
     });
+
+    if (backgroundSyncOwnerLeaseVersion !== backgroundSyncOwnerLeaseStartVersion) {
+      await controller.stop().catch(() => undefined);
+      return;
+    }
+
+    backgroundSyncOwnerLeaseController = controller;
     backgroundSyncOwnerLeaseSettled = true;
-  })().catch((err) => {
-    backgroundSyncOwnerLeaseSettled = true;
-    console.warn("[Tabber] Failed to bootstrap background sync:", err);
-  });
+  })();
+  backgroundSyncOwnerLeaseBootstrapPromise = bootstrapPromise;
+  void bootstrapPromise
+    .catch((err) => {
+      console.warn("[Tabber] Failed to bootstrap background sync:", err);
+    })
+    .finally(() => {
+      if (backgroundSyncOwnerLeaseBootstrapPromise === bootstrapPromise) {
+        backgroundSyncOwnerLeaseBootstrapPromise = null;
+      }
+      backgroundSyncOwnerLeaseSettled = true;
+    });
 
   // Keep sync configuration fresh when the dashboard updates settings.
   browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {

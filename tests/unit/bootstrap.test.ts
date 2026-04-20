@@ -29,6 +29,13 @@ describe("selectBootstrapUpdate", () => {
     expect(result.mode).toBe("full");
     expect(result.invalidStateVector).toBe(true);
   });
+
+  it("preserves requested diff diagnostics for empty documents", () => {
+    const result = selectBootstrapUpdate(null, "c3RhdGUtdmVjdG9y");
+    expect(result.mode).toBe("empty");
+    expect(result.requestedDiff).toBe(true);
+    expect(result.update).toBeNull();
+  });
 });
 
 describe("shouldFinalizeDocAfterDisconnect", () => {

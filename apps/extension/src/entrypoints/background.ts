@@ -43,9 +43,17 @@ import {
   setTabberSyncOwnerActive,
   tabberWsSyncBaseUrlFromServerBaseUrl,
 } from "@/lib/yjs";
+import {
+  clearWindowReconcileSuppression,
+  getWindowReconcileSuppressionStatus,
+  restoreWindowReconcileSuppression,
+  setWindowReconcileSuppression,
+  type WindowReconcileSuppressionState,
+} from "@/lib/reconcileSuppression";
 
 const DASHBOARD_PATH = "/dashboard.html";
 const RECONCILE_DEBOUNCE_MS = 150;
+const APPLY_RECONCILE_SUPPRESSION_FALLBACK_MS = 5 * 60_000;
 const CONTEXT_MENU_OPEN_DASHBOARD_ID = "tabber-open-dashboard";
 const ENSURE_PINNED_ALARM_PREFIX = "tabber-ensure-pinned:";
 const ENSURE_PINNED_RETRY_WINDOW_MS = 10 * 60_000;
@@ -137,6 +145,7 @@ interface PersistedBackgroundRuntimeState {
   ensurePinnedLastActivatedEnsureMs: Array<[number, number]>;
   ensurePinnedRetryState: Array<[number, EnsurePinnedRetryState]>;
   reconcileSuppressUntilMs: Array<[number, number]>;
+  reconcileSuppressedActiveWindowIds: number[];
   autoUpdateSuppressUntilMs: Array<[number, number]>;
   detachedTabs: Array<[number, PersistedDetachedTabContext]>;
   autoUpdateRetryState: Array<[number, PersistedAutoUpdateRetryState]>;
@@ -149,11 +158,24 @@ let runtimeStatePersistDirty = false;
 
 type StorageAreaLike = Pick<Browser.storage.StorageArea, "get" | "set" | "remove">;
 
-function getSessionStorageArea(): StorageAreaLike {
+function getRuntimeStateStorage(): {
+  storageArea: StorageAreaLike;
+  isSessionBacked: boolean;
+} {
   const sessionArea = (browser.storage as unknown as {
     session?: Browser.storage.StorageArea;
   }).session;
-  return sessionArea ?? browser.storage.local;
+  if (sessionArea) {
+    return {
+      storageArea: sessionArea,
+      isSessionBacked: true,
+    };
+  }
+
+  return {
+    storageArea: browser.storage.local,
+    isSessionBacked: false,
+  };
 }
 
 async function resetBackgroundRuntimeStateForTests(): Promise<void> {
@@ -176,6 +198,7 @@ async function resetBackgroundRuntimeStateForTests(): Promise<void> {
   autoUpdateInWindowQueue.clear();
   autoUpdateActiveWindows.clear();
   reconcileSuppressUntilMs.clear();
+  reconcileSuppressedActiveWindows.clear();
   autoUpdateSuppressUntilMs.clear();
   autoUpdateRetryTimers.clear();
   autoUpdateRetryState.clear();
@@ -190,7 +213,7 @@ async function resetBackgroundRuntimeStateForTests(): Promise<void> {
     );
   }
 
-  await getSessionStorageArea().remove(BACKGROUND_RUNTIME_STATE_KEY).catch(() => undefined);
+  await getRuntimeStateStorage().storageArea.remove(BACKGROUND_RUNTIME_STATE_KEY).catch(() => undefined);
 }
 
 function mapToArray<V>(map: Map<number, V>): Array<[number, V]> {
@@ -523,6 +546,11 @@ async function ensurePinnedTabsInAllWindows(): Promise<void> {
 const autoUpdateInWindowQueue = new Map<number, Promise<void>>();
 const autoUpdateActiveWindows = new Set<number>();
 const reconcileSuppressUntilMs = new Map<number, number>();
+const reconcileSuppressedActiveWindows = new Set<number>();
+const reconcileSuppressionState: WindowReconcileSuppressionState = {
+  untilMsByWindowId: reconcileSuppressUntilMs,
+  activeWindowIds: reconcileSuppressedActiveWindows,
+};
 const autoUpdateSuppressUntilMs = new Map<number, number>();
 const autoUpdateRetryTimers = new Map<number, number>();
 const autoUpdateRetryState = new Map<number, PersistedAutoUpdateRetryState>();
@@ -556,6 +584,7 @@ function snapshotBackgroundRuntimeState(): PersistedBackgroundRuntimeState {
     ensurePinnedLastActivatedEnsureMs: mapToArray(ensurePinnedLastActivatedEnsureMs),
     ensurePinnedRetryState: mapToArray(ensurePinnedRetryState),
     reconcileSuppressUntilMs: mapToArray(reconcileSuppressUntilMs),
+    reconcileSuppressedActiveWindowIds: Array.from(reconcileSuppressedActiveWindows),
     autoUpdateSuppressUntilMs: mapToArray(autoUpdateSuppressUntilMs),
     detachedTabs: mapToArray(detachedTabs),
     autoUpdateRetryState: mapToArray(autoUpdateRetryState),
@@ -575,7 +604,7 @@ function persistBackgroundRuntimeStateSoon(): void {
   if (runtimeStatePersistPromise) return;
   runtimeStatePersistPromise = Promise.resolve()
     .then(async () => {
-      const storageArea = getSessionStorageArea();
+      const { storageArea } = getRuntimeStateStorage();
       while (runtimeStatePersistDirty) {
         runtimeStatePersistDirty = false;
         await storageArea.set({
@@ -605,7 +634,7 @@ function scheduleAutoUpdateRetryTimer(windowId: number, state: PersistedAutoUpda
 }
 
 async function restoreBackgroundRuntimeState(): Promise<void> {
-  const storageArea = getSessionStorageArea();
+  const { storageArea, isSessionBacked } = getRuntimeStateStorage();
   const raw = await storageArea.get(BACKGROUND_RUNTIME_STATE_KEY);
   const persisted = raw[BACKGROUND_RUNTIME_STATE_KEY] as Partial<PersistedBackgroundRuntimeState> | undefined;
   if (!persisted || typeof persisted !== "object") return;
@@ -613,7 +642,14 @@ async function restoreBackgroundRuntimeState(): Promise<void> {
   mapFromArray(persisted.dashboardTabIdByWindowId, dashboardTabIdByWindowId);
   mapFromArray(persisted.ensurePinnedLastActivatedEnsureMs, ensurePinnedLastActivatedEnsureMs);
   mapFromArray(persisted.ensurePinnedRetryState, ensurePinnedRetryState);
-  mapFromArray(persisted.reconcileSuppressUntilMs, reconcileSuppressUntilMs);
+  const reconcileSuppressedActiveWindowIds =
+    persisted.reconcileSuppressedActiveWindowIds ??
+    (isSessionBacked ? undefined : persisted.reconcileSuppressUntilMs?.map(([windowId]) => windowId));
+  restoreWindowReconcileSuppression(reconcileSuppressionState, {
+    timedEntries: persisted.reconcileSuppressUntilMs,
+    activeWindowIds: reconcileSuppressedActiveWindowIds,
+    canRestoreActiveSuppression: isSessionBacked,
+  });
   mapFromArray(persisted.autoUpdateSuppressUntilMs, autoUpdateSuppressUntilMs);
   mapFromArray(persisted.detachedTabs, detachedTabs);
   mapFromArray(persisted.autoUpdateRetryState, autoUpdateRetryState);
@@ -630,9 +666,6 @@ async function restoreBackgroundRuntimeState(): Promise<void> {
   }
 
   const now = Date.now();
-  for (const [windowId, until] of reconcileSuppressUntilMs.entries()) {
-    if (until <= now) reconcileSuppressUntilMs.delete(windowId);
-  }
   for (const [windowId, until] of autoUpdateSuppressUntilMs.entries()) {
     if (until <= now) autoUpdateSuppressUntilMs.delete(windowId);
   }
@@ -660,27 +693,31 @@ async function restoreBackgroundRuntimeState(): Promise<void> {
   }
 }
 
-function suppressReconcileForWindow(windowId: number, durationMs: number): void {
-  reconcileSuppressUntilMs.set(windowId, Date.now() + durationMs);
+function suppressReconcileForWindow(windowId: number, durationMs?: number): void {
+  setWindowReconcileSuppression(reconcileSuppressionState, windowId, {
+    durationMs,
+    fallbackMs: APPLY_RECONCILE_SUPPRESSION_FALLBACK_MS,
+  });
   persistBackgroundRuntimeStateSoon();
   scheduleReconcileTimer(windowId);
 }
 
 function clearReconcileSuppressionForWindow(windowId: number): void {
-  if (!reconcileSuppressUntilMs.delete(windowId)) return;
-  persistBackgroundRuntimeStateSoon();
+  const { removedTimedSuppression, removedActiveSuppression } = clearWindowReconcileSuppression(
+    reconcileSuppressionState,
+    windowId
+  );
+  if (!removedTimedSuppression && !removedActiveSuppression) return;
+  if (removedTimedSuppression) persistBackgroundRuntimeStateSoon();
   scheduleReconcileTimer(windowId);
 }
 
 function isReconcileSuppressedForWindow(windowId: number): boolean {
-  const until = reconcileSuppressUntilMs.get(windowId);
-  if (until === undefined) return false;
-  if (Date.now() > until) {
-    reconcileSuppressUntilMs.delete(windowId);
+  const suppression = getWindowReconcileSuppressionStatus(reconcileSuppressionState, windowId);
+  if (suppression.expiredTimedSuppression) {
     persistBackgroundRuntimeStateSoon();
-    return false;
   }
-  return true;
+  return suppression.untilMs !== undefined;
 }
 
 function suppressAutoUpdateForWindow(windowId: number, durationMs: number): void {
@@ -720,7 +757,9 @@ function scheduleReconcileTimer(windowId: number): void {
   cancelReconcile(windowId);
 
   const nowMs = Date.now();
-  const suppressUntil = reconcileSuppressUntilMs.get(windowId);
+  const suppression = getWindowReconcileSuppressionStatus(reconcileSuppressionState, windowId, nowMs);
+  if (suppression.expiredTimedSuppression) persistBackgroundRuntimeStateSoon();
+  const suppressUntil = suppression.untilMs;
   const debouncedAtMs = state.lastRequestedAtMs + RECONCILE_DEBOUNCE_MS;
   let runAtMs = Math.max(debouncedAtMs, suppressUntil ?? 0, nowMs);
 
@@ -1320,7 +1359,7 @@ export default defineBackground(() => {
       const internalMessage = msg as Extract<TabberInternalMessage, { type: "tabber:internal:reconcile-suppress" }>;
       return respond(
         Promise.resolve().then(() => {
-          suppressReconcileForWindow(internalMessage.windowId, internalMessage.durationMs ?? 15_000);
+          suppressReconcileForWindow(internalMessage.windowId, internalMessage.durationMs);
           return { ok: true };
         })
       );

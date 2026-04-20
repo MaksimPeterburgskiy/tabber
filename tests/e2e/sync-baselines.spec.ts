@@ -8,6 +8,7 @@ import type {
 } from "@tabber/shared";
 import { sendRuntimeMessage, startHarness } from "./support/harness";
 import { writeSyncBaselineArtifact } from "./support/artifacts";
+import { collectMeasuredMetrics, filterSnapshotToWindow } from "./support/baselineMetrics";
 
 const ROOT_DIR = process.cwd();
 
@@ -47,83 +48,6 @@ async function waitIdle(page: any, timeoutMs = 15_000): Promise<void> {
 
 async function exportWindowTabs(page: any, windowId: number): Promise<Array<{ url: string; pinned: boolean }>> {
   return sendRuntimeMessage(page, { type: "tabber:test:window:tabs", windowId });
-}
-
-function percentile(values: number[], p: number): number {
-  if (values.length === 0) {
-    throw new Error("Cannot calculate a percentile from an empty set of values.");
-  }
-
-  const sorted = [...values].sort((left, right) => left - right);
-  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
-  return sorted[index];
-}
-
-function filterSnapshotToWindow(
-  snapshot: TabberDiagnosticsSnapshot,
-  startedAt: number,
-  finishedAt: number
-): TabberDiagnosticsSnapshot {
-  const events = snapshot.events.filter(
-    (event) => event.timestamp >= startedAt && event.timestamp <= finishedAt
-  );
-  const counters: Record<string, number> = {};
-
-  for (const event of events) {
-    counters[`${event.operation}:${event.status}`] = (counters[`${event.operation}:${event.status}`] ?? 0) + 1;
-    if (event.noOp) {
-      counters[`${event.operation}:no-op`] = (counters[`${event.operation}:no-op`] ?? 0) + 1;
-    }
-  }
-
-  return {
-    ...snapshot,
-    updatedAt: finishedAt,
-    droppedEvents: snapshot.droppedEvents,
-    counters,
-    events,
-  };
-}
-
-function collectMeasuredMetrics(snapshots: TabberDiagnosticsSnapshot[], extraMetrics: Record<string, number>) {
-  const reconcileDurations = snapshots.flatMap((snapshot) =>
-    snapshot.events
-      .filter((event) => event.operation === "reconcile.run" && typeof event.durationMs === "number")
-      .map((event) => event.durationMs as number)
-  );
-  const applyPasses = snapshots.reduce(
-    (count, snapshot) =>
-      count +
-      snapshot.events.filter((event) => event.operation === "apply.sync-window" && event.status === "success").length,
-    0
-  );
-  const remoteChangeCount = snapshots.reduce(
-    (count, snapshot) =>
-      count +
-      snapshot.events.filter((event) => {
-        if (event.status !== "success") return false;
-        if (event.operation === "sync.bootstrap") {
-          return event.noOp !== true;
-        }
-        return (
-          (event.operation === "materialize.workspace" || event.operation === "materialize.root") &&
-          event.cause === "remote"
-        );
-      }).length,
-    0
-  );
-
-  const metrics: Record<string, number> = {
-    ...extraMetrics,
-    maxApplyPassesPerRemoteChange:
-      remoteChangeCount > 0 ? applyPasses / remoteChangeCount : applyPasses,
-  };
-
-  if (reconcileDurations.length > 0) {
-    metrics.localReconcileP95Ms = percentile(reconcileDurations, 0.95);
-  }
-
-  return metrics;
 }
 
 async function captureScenarioDiagnostics(
@@ -260,7 +184,7 @@ test("two-profile convergence", async ({}, testInfo) => {
       expect(rightState.windowMappings.some((mapping: any) => mapping.browserWindowId === rightLinked.windowId)).toBe(true);
 
       const thresholds = scenario("two-profile-convergence").thresholds;
-      const metrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {
+      const metrics = collectMeasuredMetrics("two-profile-convergence", [leftDiagnostics, rightDiagnostics], {
         convergenceP95Ms: convergenceMs,
       });
       assertScenarioThresholds("two-profile-convergence", thresholds, metrics);
@@ -401,7 +325,7 @@ test("restart reconnect bootstrap", async ({}, testInfo) => {
       );
 
       const thresholds = scenario("restart-reconnect-bootstrap").thresholds;
-      const metrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {
+      const metrics = collectMeasuredMetrics("restart-reconnect-bootstrap", [leftDiagnostics, rightDiagnostics], {
         reconnectVisibleMs,
       });
       assertScenarioThresholds("restart-reconnect-bootstrap", thresholds, metrics);
@@ -475,7 +399,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       ]);
 
       const mediumThresholds = scenario("large-bootstrap-medium").thresholds;
-      const mediumMetrics = collectMeasuredMetrics(mediumDiagnostics, {
+      const mediumMetrics = collectMeasuredMetrics("large-bootstrap-medium", mediumDiagnostics, {
         reconnectVisibleMs: mediumReconnectVisibleMs,
       });
       assertScenarioThresholds("large-bootstrap-medium", mediumThresholds, mediumMetrics);
@@ -547,7 +471,7 @@ test("large bootstrap medium and heavy", async ({}, testInfo) => {
       ]);
 
       const heavyThresholds = scenario("large-bootstrap-heavy").thresholds;
-      const heavyMetrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {
+      const heavyMetrics = collectMeasuredMetrics("large-bootstrap-heavy", [leftDiagnostics, rightDiagnostics], {
         reconnectVisibleMs: heavyReconnectVisibleMs,
       });
       assertScenarioThresholds("large-bootstrap-heavy", heavyThresholds, heavyMetrics);
@@ -648,7 +572,7 @@ test("concurrent edits", async ({}, testInfo) => {
       );
 
       const thresholds = scenario("concurrent-edits").thresholds;
-      const metrics = collectMeasuredMetrics([leftDiagnostics, rightDiagnostics], {
+      const metrics = collectMeasuredMetrics("concurrent-edits", [leftDiagnostics, rightDiagnostics], {
         convergenceP95Ms: convergenceMs,
       });
       assertScenarioThresholds("concurrent-edits", thresholds, metrics);

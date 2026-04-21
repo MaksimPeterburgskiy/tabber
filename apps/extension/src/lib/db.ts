@@ -7,6 +7,7 @@ import type {
   WorkspaceVisit,
 } from "@tabber/shared";
 import {
+  highResNowMs,
   TABBER_YJS_ROOT_WORKSPACES_MAP_KEY,
   TABBER_YJS_WORKSPACE_GROUPS_MAP_KEY,
   TABBER_YJS_WORKSPACE_GROUP_TABS_MAP_KEY,
@@ -56,10 +57,6 @@ function notifyDbMaterialized(
   } catch {
     // ignore
   }
-}
-
-function nowMs(): number {
-  return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
 
 type ReconcileSuppressionControl = {
@@ -594,11 +591,11 @@ async function materializeRootOnce(cause: TabberDocUpdateCause = DEFAULT_UPDATE_
     let existingWorkspaceIdsCount = 0;
     let transactionMs = 0;
 
-    const transactionStartedAt = nowMs();
+    const transactionStartedAt = highResNowMs();
     await db.transaction("rw", db.workspaces, async () => {
-      const existingWorkspaceIdsStartedAt = nowMs();
+      const existingWorkspaceIdsStartedAt = highResNowMs();
       const existingIds = new Set<string>((await db.workspaces.toCollection().primaryKeys()) as string[]);
-      existingWorkspaceIdsQueryMs = nowMs() - existingWorkspaceIdsStartedAt;
+      existingWorkspaceIdsQueryMs = highResNowMs() - existingWorkspaceIdsStartedAt;
       existingWorkspaceIdsCount = existingIds.size;
       const desiredIds = new Set(desired.map((w) => w.id));
 
@@ -616,7 +613,7 @@ async function materializeRootOnce(cause: TabberDocUpdateCause = DEFAULT_UPDATE_
         rowsDeleted += toDelete.length;
       }
     });
-    transactionMs = nowMs() - transactionStartedAt;
+    transactionMs = highResNowMs() - transactionStartedAt;
 
     // Ensure workspace docs are loaded and materialized.
     const workspaceIds = Array.from(yWorkspaces.keys());
@@ -746,13 +743,13 @@ async function materializeWorkspaceOnce(
     let existingTabIdsCount = 0;
     let transactionMs = 0;
     let cleanupMs = 0;
-    const transactionStartedAt = nowMs();
+    const transactionStartedAt = highResNowMs();
     await db.transaction("rw", db.tabGroups, db.tabEntries, async () => {
-      const existingGroupIdsStartedAt = nowMs();
+      const existingGroupIdsStartedAt = highResNowMs();
       const existingGroupIds = new Set<string>(
         (await db.tabGroups.where("workspaceId").equals(workspaceId).primaryKeys()) as string[]
       );
-      existingGroupIdsQueryMs = nowMs() - existingGroupIdsStartedAt;
+      existingGroupIdsQueryMs = highResNowMs() - existingGroupIdsStartedAt;
       existingGroupIdsCount = existingGroupIds.size;
       const desiredGroupIds = new Set(desiredGroups.map((g) => g.id));
 
@@ -776,11 +773,11 @@ async function materializeWorkspaceOnce(
       // Tabs: replace for all current groups in this workspace.
       const groupIds = desiredGroups.map((g) => g.id);
       if (groupIds.length > 0) {
-        const existingTabIdsStartedAt = nowMs();
+        const existingTabIdsStartedAt = highResNowMs();
         const existingTabIds = new Set<string>(
           (await db.tabEntries.where("groupId").anyOf(groupIds).primaryKeys()) as string[]
         );
-        existingTabIdsQueryMs = nowMs() - existingTabIdsStartedAt;
+        existingTabIdsQueryMs = highResNowMs() - existingTabIdsStartedAt;
         existingTabIdsCount = existingTabIds.size;
         const desiredTabIds = new Set(desiredTabs.map((t) => t.id));
 
@@ -802,11 +799,11 @@ async function materializeWorkspaceOnce(
       // Clean local mappings for groups that were removed.
       // (done outside this transaction, but still serialized by IndexedDB)
     });
-    transactionMs = nowMs() - transactionStartedAt;
+    transactionMs = highResNowMs() - transactionStartedAt;
 
-    const cleanupStartedAt = nowMs();
+    const cleanupStartedAt = highResNowMs();
     await cleanupLocalStateForDeletedGroups(deletedGroupIds);
-    cleanupMs = nowMs() - cleanupStartedAt;
+    cleanupMs = highResNowMs() - cleanupStartedAt;
 
     broadcastDbInvalidated({ scope: "workspace", workspaceId, cause });
     notifyDbMaterialized("workspace", workspaceId, cause);
@@ -2075,7 +2072,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   const upserts = plan.plannedTabUpserts.filter((t) => t.needsUpsert);
 
   if (orderChanged || upserts.length > 0 || plan.closedEntryIds.length > 0) {
-    const yjsWriteStartedAt = nowMs();
+    const yjsWriteStartedAt = highResNowMs();
     wsDoc.transact(() => {
       // Upsert any tabs whose syncable fields changed.
       for (const t of upserts) {
@@ -2112,7 +2109,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
       operation: "reconcile.write-yjs",
       profileKey: "reconcile.write-yjs.sync-window",
       status: "success",
-      durationMs: nowMs() - yjsWriteStartedAt,
+      durationMs: highResNowMs() - yjsWriteStartedAt,
       cause: "sync-window",
       ids: {
         windowId: browserWindowId,
@@ -2128,7 +2125,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   }
 
   // Local mapping cleanup.
-  const mappingWriteStartedAt = nowMs();
+  const mappingWriteStartedAt = highResNowMs();
   await db.transaction("rw", db.tabMappings, async () => {
     if (plan.mappingPuts.length > 0) {
       await db.tabMappings.bulkPut(plan.mappingPuts);
@@ -2141,7 +2138,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
     operation: "dexie.transaction",
     profileKey: "dexie.transaction.reconcile.tab-mappings",
     status: "success",
-    durationMs: nowMs() - mappingWriteStartedAt,
+    durationMs: highResNowMs() - mappingWriteStartedAt,
     cause: "sync-window",
     ids: {
       windowId: browserWindowId,

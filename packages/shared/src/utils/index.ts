@@ -14,6 +14,10 @@ export function now(): number {
   return Date.now();
 }
 
+export function highResNowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
 export function normalizeUrl(rawUrl: string): string | null {
   try {
     const url = new URL(rawUrl);
@@ -79,4 +83,3 @@ export function createEnvelope<T>(
     payload,
   };
 }
-

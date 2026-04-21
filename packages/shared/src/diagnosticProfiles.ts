@@ -52,31 +52,45 @@ function updateNamedNumericProfiles(
   return changed ? next : current;
 }
 
-export function buildDiagnosticProfiles(
-  events: TabberDiagnosticsEventFields[]
+function applyDiagnosticEventToProfilesInPlace(
+  profiles: Record<string, TabberDiagnosticsProfileSummary>,
+  event: TabberDiagnosticsEventFields
+): void {
+  const profileKey = event.profileKey ?? event.operation;
+  const current = profiles[profileKey];
+  const statuses = { ...(current?.statuses ?? {}) };
+  statuses[event.status] = (statuses[event.status] ?? 0) + 1;
+
+  profiles[profileKey] = {
+    profileKey,
+    operation: event.operation,
+    samples: (current?.samples ?? 0) + 1,
+    noOpCount: (current?.noOpCount ?? 0) + (event.noOp ? 1 : 0),
+    lastTimestamp: event.timestamp,
+    statuses,
+    durationMs:
+      typeof event.durationMs === "number"
+        ? updateNumericProfile(current?.durationMs, event.durationMs)
+        : current?.durationMs,
+    counts: updateNamedNumericProfiles(current?.counts, event.counts),
+    bytes: updateNamedNumericProfiles(current?.bytes, event.bytes),
+  };
+}
+
+export function addDiagnosticEventToProfiles(
+  profiles: Record<string, TabberDiagnosticsProfileSummary>,
+  event: TabberDiagnosticsEventFields
 ): Record<string, TabberDiagnosticsProfileSummary> {
+  const next = { ...profiles };
+  applyDiagnosticEventToProfilesInPlace(next, event);
+  return next;
+}
+
+export function buildDiagnosticProfiles(events: TabberDiagnosticsEventFields[]): Record<string, TabberDiagnosticsProfileSummary> {
   const profiles: Record<string, TabberDiagnosticsProfileSummary> = {};
 
   for (const event of events) {
-    const profileKey = event.profileKey ?? event.operation;
-    const current = profiles[profileKey];
-    const statuses = { ...(current?.statuses ?? {}) };
-    statuses[event.status] = (statuses[event.status] ?? 0) + 1;
-
-    profiles[profileKey] = {
-      profileKey,
-      operation: event.operation,
-      samples: (current?.samples ?? 0) + 1,
-      noOpCount: (current?.noOpCount ?? 0) + (event.noOp ? 1 : 0),
-      lastTimestamp: event.timestamp,
-      statuses,
-      durationMs:
-        typeof event.durationMs === "number"
-          ? updateNumericProfile(current?.durationMs, event.durationMs)
-          : current?.durationMs,
-      counts: updateNamedNumericProfiles(current?.counts, event.counts),
-      bytes: updateNamedNumericProfiles(current?.bytes, event.bytes),
-    };
+    applyDiagnosticEventToProfilesInPlace(profiles, event);
   }
 
   return profiles;

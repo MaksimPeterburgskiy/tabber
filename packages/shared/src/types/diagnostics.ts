@@ -14,6 +14,7 @@ export interface TabberDiagnosticsEventFields {
   timestamp: number;
   component: TabberDiagnosticsComponent;
   operation: string;
+  profileKey?: string;
   status: TabberDiagnosticsStatus;
   durationMs?: number;
   cause?: string;
@@ -24,6 +25,27 @@ export interface TabberDiagnosticsEventFields {
   detail?: Record<string, string | number | boolean | null>;
 }
 
+export interface TabberDiagnosticsNumericProfile {
+  count: number;
+  total: number;
+  min: number;
+  max: number;
+  last: number;
+  average: number;
+}
+
+export interface TabberDiagnosticsProfileSummary {
+  profileKey: string;
+  operation: string;
+  samples: number;
+  noOpCount: number;
+  lastTimestamp: number;
+  statuses: Partial<Record<TabberDiagnosticsStatus, number>>;
+  durationMs?: TabberDiagnosticsNumericProfile;
+  counts?: Record<string, TabberDiagnosticsNumericProfile>;
+  bytes?: Record<string, TabberDiagnosticsNumericProfile>;
+}
+
 export interface TabberDiagnosticsSnapshot {
   enabled: boolean;
   runId: string | null;
@@ -31,6 +53,7 @@ export interface TabberDiagnosticsSnapshot {
   droppedEvents: number;
   counters: Record<string, number>;
   events: TabberDiagnosticsEventFields[];
+  profiles: Record<string, TabberDiagnosticsProfileSummary>;
 }
 
 export interface TabberSyncBaselineThresholds {

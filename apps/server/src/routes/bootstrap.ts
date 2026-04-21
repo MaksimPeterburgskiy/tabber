@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { verifyToken } from "../auth";
 import { TABBER_YJS_ROOT_DOC_NAME, tabberWorkspaceDocName } from "@tabber/shared";
 import { getLatestYjsUpdate } from "../yjs";
-import { recordServerDiagnostic } from "../diagnostics";
+import { profileServerDiagnosticStep, recordServerDiagnostic } from "../diagnostics";
 import { selectBootstrapUpdate } from "../bootstrap";
 
 interface BootstrapQuery {
@@ -30,7 +30,28 @@ export async function bootstrapRoutes(fastify: FastifyInstance) {
         (workspaceId ? tabberWorkspaceDocName(workspaceId) : TABBER_YJS_ROOT_DOC_NAME);
 
       const latestUpdate = await getLatestYjsUpdate(resolvedDocName);
-      const selection = selectBootstrapUpdate(latestUpdate, stateVectorBase64);
+      const selection = await profileServerDiagnosticStep(
+        {
+          operation: "bootstrap.diff",
+          profileKey: "bootstrap.diff.selection",
+          ids: {
+            docName: resolvedDocName,
+          },
+          onSuccess: (result) => ({
+            cause: result.mode,
+            bytes: {
+              full: result.fullBytes,
+              returned: result.returnedBytes,
+            },
+            counts: {
+              requestedDiff: result.requestedDiff ? 1 : 0,
+              invalidStateVector: result.invalidStateVector ? 1 : 0,
+            },
+            noOp: result.mode === "empty",
+          }),
+        },
+        () => selectBootstrapUpdate(latestUpdate, stateVectorBase64)
+      );
 
       recordServerDiagnostic({
         operation: "bootstrap.respond",

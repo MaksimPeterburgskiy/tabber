@@ -10,6 +10,7 @@ function createSnapshot(overrides: Partial<TabberDiagnosticsSnapshot>): TabberDi
     droppedEvents: 0,
     counters: {},
     events: [],
+    profiles: {},
     ...overrides,
   };
 }

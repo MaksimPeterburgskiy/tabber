@@ -1,3 +1,4 @@
+import { buildDiagnosticProfiles } from "@tabber/shared";
 import type { TabberDiagnosticsEventFields, TabberDiagnosticsSnapshot } from "@tabber/shared";
 
 const DIAGNOSTICS_STORAGE_KEY = "tabber:diagnostics";
@@ -31,6 +32,7 @@ function createEmptySnapshot(runId: string | null = null): TabberDiagnosticsSnap
     droppedEvents: 0,
     counters: {},
     events: [],
+    profiles: {},
   };
 }
 
@@ -64,6 +66,7 @@ async function readSnapshot(): Promise<TabberDiagnosticsSnapshot> {
     droppedEvents: typeof snapshot.droppedEvents === "number" ? snapshot.droppedEvents : 0,
     counters: snapshot.counters && typeof snapshot.counters === "object" ? snapshot.counters : {},
     events: Array.isArray(snapshot.events) ? snapshot.events : [],
+    profiles: buildDiagnosticProfiles(Array.isArray(snapshot.events) ? snapshot.events : []),
   };
 }
 
@@ -157,6 +160,7 @@ export async function recordExtensionDiagnosticLocally(event: ExtensionDiagnosti
       droppedEvents,
       counters,
       events,
+      profiles: buildDiagnosticProfiles(events),
     };
   });
 }
@@ -183,4 +187,54 @@ export async function recordExtensionDiagnostic(event: ExtensionDiagnosticEventI
 export async function exportExtensionDiagnostics(): Promise<TabberDiagnosticsSnapshot> {
   await updateQueue.catch(() => undefined);
   return readSnapshot();
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+function mergeDetail(
+  base: Record<string, string | number | boolean | null> | undefined,
+  extra: Record<string, string | number | boolean | null> | undefined
+): Record<string, string | number | boolean | null> | undefined {
+  if (!base && !extra) return undefined;
+  return {
+    ...(base ?? {}),
+    ...(extra ?? {}),
+  };
+}
+
+export async function profileExtensionDiagnosticStep<T>(
+  event: Omit<ExtensionDiagnosticEventInput, "status" | "durationMs"> & {
+    onSuccess?: (result: T) => Partial<Omit<ExtensionDiagnosticEventInput, "status" | "durationMs">>;
+    onError?: (error: unknown) => Partial<Omit<ExtensionDiagnosticEventInput, "status" | "durationMs">>;
+  },
+  run: () => Promise<T> | T
+): Promise<T> {
+  const startedAt = nowMs();
+
+  try {
+    const result = await run();
+    const successFields = event.onSuccess?.(result);
+    await recordExtensionDiagnostic({
+      ...event,
+      ...successFields,
+      detail: mergeDetail(event.detail, successFields?.detail),
+      status: "success",
+      durationMs: nowMs() - startedAt,
+    });
+    return result;
+  } catch (error) {
+    const errorFields = event.onError?.(error);
+    await recordExtensionDiagnostic({
+      ...event,
+      ...errorFields,
+      detail: mergeDetail(errorFields?.detail, {
+        message: error instanceof Error ? error.message : String(error),
+      }),
+      status: "error",
+      durationMs: nowMs() - startedAt,
+    });
+    throw error;
+  }
 }

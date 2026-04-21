@@ -24,7 +24,7 @@ import {
 } from "./yjs";
 import type { TabberDocUpdateCause } from "./yjs";
 import { broadcastDbInvalidated } from "./dbBroadcast";
-import { recordExtensionDiagnostic } from "./diagnostics";
+import { profileExtensionDiagnosticStep, recordExtensionDiagnostic } from "./diagnostics";
 import { diffWorkspaceListenerIds, mergeMaterializerCause, DEFAULT_UPDATE_CAUSE } from "./materializerPlan";
 import { getTabNavigationUrl } from "./browserTabs";
 import { planTabGroupReconcile } from "./reconcilePlan";
@@ -56,6 +56,10 @@ function notifyDbMaterialized(
   } catch {
     // ignore
   }
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
 
 type ReconcileSuppressionControl = {
@@ -586,9 +590,16 @@ async function materializeRootOnce(cause: TabberDocUpdateCause = DEFAULT_UPDATE_
 
     let rowsWritten = 0;
     let rowsDeleted = 0;
+    let existingWorkspaceIdsQueryMs = 0;
+    let existingWorkspaceIdsCount = 0;
+    let transactionMs = 0;
 
+    const transactionStartedAt = nowMs();
     await db.transaction("rw", db.workspaces, async () => {
+      const existingWorkspaceIdsStartedAt = nowMs();
       const existingIds = new Set<string>((await db.workspaces.toCollection().primaryKeys()) as string[]);
+      existingWorkspaceIdsQueryMs = nowMs() - existingWorkspaceIdsStartedAt;
+      existingWorkspaceIdsCount = existingIds.size;
       const desiredIds = new Set(desired.map((w) => w.id));
 
       if (desired.length > 0) {
@@ -605,6 +616,7 @@ async function materializeRootOnce(cause: TabberDocUpdateCause = DEFAULT_UPDATE_
         rowsDeleted += toDelete.length;
       }
     });
+    transactionMs = nowMs() - transactionStartedAt;
 
     // Ensure workspace docs are loaded and materialized.
     const workspaceIds = Array.from(yWorkspaces.keys());
@@ -623,6 +635,29 @@ async function materializeRootOnce(cause: TabberDocUpdateCause = DEFAULT_UPDATE_
         rowsWritten,
         rowsDeleted,
         materializedWorkspaces: workspaceIds.length,
+      },
+    });
+    await recordExtensionDiagnostic({
+      operation: "dexie.transaction",
+      profileKey: "dexie.transaction.materialize-root",
+      status: "success",
+      durationMs: transactionMs,
+      cause: cause.reason ?? cause.source,
+      counts: {
+        desiredWorkspaces: desired.length,
+        existingWorkspaces: existingWorkspaceIdsCount,
+        rowsWritten,
+        rowsDeleted,
+      },
+    });
+    await recordExtensionDiagnostic({
+      operation: "dexie.query",
+      profileKey: "dexie.query.materialize-root.existing-workspace-ids",
+      status: "success",
+      durationMs: existingWorkspaceIdsQueryMs,
+      cause: cause.reason ?? cause.source,
+      counts: {
+        rows: existingWorkspaceIdsCount,
       },
     });
   } finally {
@@ -705,10 +740,20 @@ async function materializeWorkspaceOnce(
     let deletedGroupIds: string[] = [];
     let rowsWritten = 0;
     let rowsDeleted = 0;
+    let existingGroupIdsQueryMs = 0;
+    let existingGroupIdsCount = 0;
+    let existingTabIdsQueryMs = 0;
+    let existingTabIdsCount = 0;
+    let transactionMs = 0;
+    let cleanupMs = 0;
+    const transactionStartedAt = nowMs();
     await db.transaction("rw", db.tabGroups, db.tabEntries, async () => {
+      const existingGroupIdsStartedAt = nowMs();
       const existingGroupIds = new Set<string>(
         (await db.tabGroups.where("workspaceId").equals(workspaceId).primaryKeys()) as string[]
       );
+      existingGroupIdsQueryMs = nowMs() - existingGroupIdsStartedAt;
+      existingGroupIdsCount = existingGroupIds.size;
       const desiredGroupIds = new Set(desiredGroups.map((g) => g.id));
 
       if (desiredGroups.length > 0) {
@@ -731,9 +776,12 @@ async function materializeWorkspaceOnce(
       // Tabs: replace for all current groups in this workspace.
       const groupIds = desiredGroups.map((g) => g.id);
       if (groupIds.length > 0) {
+        const existingTabIdsStartedAt = nowMs();
         const existingTabIds = new Set<string>(
           (await db.tabEntries.where("groupId").anyOf(groupIds).primaryKeys()) as string[]
         );
+        existingTabIdsQueryMs = nowMs() - existingTabIdsStartedAt;
+        existingTabIdsCount = existingTabIds.size;
         const desiredTabIds = new Set(desiredTabs.map((t) => t.id));
 
         if (desiredTabs.length > 0) {
@@ -754,8 +802,11 @@ async function materializeWorkspaceOnce(
       // Clean local mappings for groups that were removed.
       // (done outside this transaction, but still serialized by IndexedDB)
     });
+    transactionMs = nowMs() - transactionStartedAt;
 
+    const cleanupStartedAt = nowMs();
     await cleanupLocalStateForDeletedGroups(deletedGroupIds);
+    cleanupMs = nowMs() - cleanupStartedAt;
 
     broadcastDbInvalidated({ scope: "workspace", workspaceId, cause });
     notifyDbMaterialized("workspace", workspaceId, cause);
@@ -776,6 +827,68 @@ async function materializeWorkspaceOnce(
         deletedGroups: deletedGroupIds.length,
       },
     });
+    await recordExtensionDiagnostic({
+      operation: "dexie.transaction",
+      profileKey: "dexie.transaction.materialize-workspace",
+      status: "success",
+      cause: cause.reason ?? cause.source,
+      ids: {
+        workspaceId,
+      },
+      durationMs: transactionMs,
+      counts: {
+        desiredGroups: desiredGroups.length,
+        desiredTabs: desiredTabs.length,
+        existingGroups: existingGroupIdsCount,
+        existingTabs: existingTabIdsCount,
+        rowsWritten,
+        rowsDeleted,
+      },
+    });
+    await recordExtensionDiagnostic({
+      operation: "dexie.query",
+      profileKey: "dexie.query.materialize-workspace.existing-group-ids",
+      status: "success",
+      cause: cause.reason ?? cause.source,
+      ids: {
+        workspaceId,
+      },
+      durationMs: existingGroupIdsQueryMs,
+      counts: {
+        rows: existingGroupIdsCount,
+      },
+    });
+    if (desiredGroups.length > 0) {
+      await recordExtensionDiagnostic({
+        operation: "dexie.query",
+        profileKey: "dexie.query.materialize-workspace.existing-tab-ids",
+        status: "success",
+        cause: cause.reason ?? cause.source,
+        ids: {
+          workspaceId,
+        },
+        durationMs: existingTabIdsQueryMs,
+        counts: {
+          rows: existingTabIdsCount,
+          groups: desiredGroups.length,
+        },
+      });
+    }
+    if (deletedGroupIds.length > 0) {
+      await recordExtensionDiagnostic({
+        operation: "dexie.transaction",
+        profileKey: "dexie.transaction.materialize-workspace.cleanup-deleted-groups",
+        status: "success",
+        cause: cause.reason ?? cause.source,
+        ids: {
+          workspaceId,
+        },
+        durationMs: cleanupMs,
+        counts: {
+          deletedGroups: deletedGroupIds.length,
+        },
+      });
+    }
   } finally {
     decrementWorkspaceMaterializeRunning(workspaceId);
   }
@@ -1904,7 +2017,23 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
 
   const previousOrder = order.toArray();
 
-  const existingMappings = await db.tabMappings.where("groupId").equals(groupId).toArray();
+  const existingMappings = await profileExtensionDiagnosticStep(
+    {
+      operation: "dexie.query",
+      profileKey: "dexie.query.reconcile.tab-mappings-by-group",
+      cause: "sync-window",
+      ids: {
+        windowId: browserWindowId,
+        groupId,
+      },
+      onSuccess: (rows) => ({
+        counts: {
+          rows: rows.length,
+        },
+      }),
+    },
+    () => db.tabMappings.where("groupId").equals(groupId).toArray()
+  );
   const previousEntriesById = new Map<string, YTabEntryRecord>();
   for (const entryId of previousOrder) {
     const entry = yTabs.get(entryId);
@@ -1946,6 +2075,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   const upserts = plan.plannedTabUpserts.filter((t) => t.needsUpsert);
 
   if (orderChanged || upserts.length > 0 || plan.closedEntryIds.length > 0) {
+    const yjsWriteStartedAt = nowMs();
     wsDoc.transact(() => {
       // Upsert any tabs whose syncable fields changed.
       for (const t of upserts) {
@@ -1978,9 +2108,27 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
         yTabs.delete(tabEntryId);
       }
     }, createLocalReconcileOrigin({ windowId: browserWindowId, groupId, reason: "sync-window" }));
+    await recordExtensionDiagnostic({
+      operation: "reconcile.write-yjs",
+      profileKey: "reconcile.write-yjs.sync-window",
+      status: "success",
+      durationMs: nowMs() - yjsWriteStartedAt,
+      cause: "sync-window",
+      ids: {
+        windowId: browserWindowId,
+        groupId,
+        workspaceId: group.workspaceId,
+      },
+      counts: {
+        upserts: upserts.length,
+        closedTabs: plan.closedEntryIds.length,
+        orderChanged: orderChanged ? 1 : 0,
+      },
+    });
   }
 
   // Local mapping cleanup.
+  const mappingWriteStartedAt = nowMs();
   await db.transaction("rw", db.tabMappings, async () => {
     if (plan.mappingPuts.length > 0) {
       await db.tabMappings.bulkPut(plan.mappingPuts);
@@ -1989,12 +2137,45 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
       await db.tabMappings.bulkDelete(plan.removedEntryIds);
     }
   });
+  await recordExtensionDiagnostic({
+    operation: "dexie.transaction",
+    profileKey: "dexie.transaction.reconcile.tab-mappings",
+    status: "success",
+    durationMs: nowMs() - mappingWriteStartedAt,
+    cause: "sync-window",
+    ids: {
+      windowId: browserWindowId,
+      groupId,
+      workspaceId: group.workspaceId,
+    },
+    counts: {
+      puts: plan.mappingPuts.length,
+      deletes: plan.removedEntryIds.length,
+    },
+  });
 
   // Periodic snapshot for restore points (best-effort; MV3 may sleep)
-  const latestSnapshot = await db.tabGroupSnapshots
-    .where("[groupId+createdAt]")
-    .between([groupId, 0], [groupId, Number.MAX_SAFE_INTEGER])
-    .last();
+  const latestSnapshot = await profileExtensionDiagnosticStep(
+    {
+      operation: "dexie.query",
+      profileKey: "dexie.query.reconcile.latest-snapshot",
+      cause: "sync-window",
+      ids: {
+        windowId: browserWindowId,
+        groupId,
+      },
+      onSuccess: (snapshot) => ({
+        counts: {
+          rows: snapshot ? 1 : 0,
+        },
+      }),
+    },
+    () =>
+      db.tabGroupSnapshots
+        .where("[groupId+createdAt]")
+        .between([groupId, 0], [groupId, Number.MAX_SAFE_INTEGER])
+        .last()
+  );
 
   const shouldSnapshot =
     settings.snapshotsEnabled &&
@@ -2002,15 +2183,31 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
     (!latestSnapshot || timestamp - latestSnapshot.createdAt >= settings.snapshotIntervalMs);
 
   if (shouldSnapshot) {
-    await db.tabGroupSnapshots.add({
-      id: generateId(),
-      groupId,
-      workspaceId: group.workspaceId,
-      name: `${group.name} (Auto)`,
-      reason: "periodic",
-      createdAt: timestamp,
-      tabs: snapshotTabs,
-    });
+    await profileExtensionDiagnosticStep(
+      {
+        operation: "dexie.write",
+        profileKey: "dexie.write.reconcile.snapshot-create",
+        cause: "sync-window",
+        ids: {
+          windowId: browserWindowId,
+          groupId,
+          workspaceId: group.workspaceId,
+        },
+        counts: {
+          tabs: snapshotTabs.length,
+        },
+      },
+      () =>
+        db.tabGroupSnapshots.add({
+          id: generateId(),
+          groupId,
+          workspaceId: group.workspaceId,
+          name: `${group.name} (Auto)`,
+          reason: "periodic",
+          createdAt: timestamp,
+          tabs: snapshotTabs,
+        })
+    );
   }
 
   await recordExtensionDiagnostic({

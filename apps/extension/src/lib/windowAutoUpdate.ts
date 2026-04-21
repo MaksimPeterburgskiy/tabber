@@ -1,11 +1,7 @@
+import { getTabNavigationUrl } from "./browserTabs";
 import { db, getTabEntriesForGroup, getTabGroup } from "./db";
 import { recordExtensionDiagnostic } from "./diagnostics";
 import { planWindowApply } from "./windowApplyPlan";
-
-function getTabUrl(tab: Browser.tabs.Tab): string | undefined {
-  const pendingUrl = (tab as { pendingUrl?: string }).pendingUrl;
-  return pendingUrl ?? tab.url;
-}
 
 // Detect the transient Chrome error thrown while a tab strip is being modified (e.g., during drag).
 function isTabsCannotBeEditedError(error: unknown): boolean {
@@ -85,7 +81,7 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
 
   const initialTabs = await browser.tabs.query({ windowId: browserWindowId });
   const initialSyncableTabs = initialTabs
-    .filter((t) => t.id !== undefined && isSyncableUrl(getTabUrl(t)))
+    .filter((t) => t.id !== undefined && isSyncableUrl(getTabNavigationUrl(t)))
     .slice()
     .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 
@@ -99,7 +95,7 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     existingMappings,
     initialSyncableTabs: initialSyncableTabs.map((tab) => ({
       browserTabId: tab.id!,
-      url: getTabUrl(tab),
+      url: getTabNavigationUrl(tab),
       pinned: tab.pinned ?? false,
     })),
   });
@@ -132,7 +128,7 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     const tab = tabById.get(tabId);
     if (!tab) continue;
 
-    const currentUrl = getTabUrl(tab);
+    const currentUrl = getTabNavigationUrl(tab);
     if (currentUrl && currentUrl !== entry.url) {
       await updateTabBestEffort(tabId, { url: entry.url });
     }
@@ -144,7 +140,9 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
 
   // Refresh after pinning, since pinned/unpinned affects index constraints.
   const afterPinTabs = await browser.tabs.query({ windowId: browserWindowId });
-  const pinnedNonSyncableCount = afterPinTabs.filter((t) => t.pinned && !isSyncableUrl(getTabUrl(t))).length;
+  const pinnedNonSyncableCount = afterPinTabs.filter(
+    (t) => t.pinned && !isSyncableUrl(getTabNavigationUrl(t))
+  ).length;
 
   const pinnedIds: number[] = [];
   const unpinnedIds: number[] = [];

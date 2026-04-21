@@ -6,6 +6,7 @@ import * as decoding from "lib0/decoding";
 import path from "node:path";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
+import { highResNowMs } from "@tabber/shared";
 import { profileServerDiagnosticStep, recordServerDiagnostic } from "./diagnostics";
 import { shouldFinalizeDocAfterDisconnect } from "./bootstrap";
 
@@ -25,10 +26,6 @@ function docPath(docName: string): string {
   return path.join(YJS_DIR, docFilename(docName));
 }
 
-function nowMs(): number {
-  return typeof performance !== "undefined" ? performance.now() : Date.now();
-}
-
 function readPersistedStateSync(docName: string): Uint8Array | null {
   try {
     const buf = fsSync.readFileSync(docPath(docName));
@@ -42,13 +39,13 @@ function readPersistedStateSync(docName: string): Uint8Array | null {
 }
 
 function encodeDocState(doc: WSSharedDoc, cause: string): Uint8Array {
-  const startedAt = nowMs();
+  const startedAt = highResNowMs();
   const state = Y.encodeStateAsUpdate(doc);
   recordServerDiagnostic({
     operation: "persist.encode",
     profileKey: `persist.encode.${cause}`,
     status: "success",
-    durationMs: nowMs() - startedAt,
+    durationMs: highResNowMs() - startedAt,
     cause,
     ids: {
       docName: doc.name,

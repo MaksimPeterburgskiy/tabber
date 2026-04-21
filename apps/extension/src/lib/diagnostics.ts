@@ -1,4 +1,4 @@
-import { buildDiagnosticProfiles } from "@tabber/shared";
+import { addDiagnosticEventToProfiles, buildDiagnosticProfiles, highResNowMs } from "@tabber/shared";
 import type { TabberDiagnosticsEventFields, TabberDiagnosticsSnapshot } from "@tabber/shared";
 
 const DIAGNOSTICS_STORAGE_KEY = "tabber:diagnostics";
@@ -66,7 +66,10 @@ async function readSnapshot(): Promise<TabberDiagnosticsSnapshot> {
     droppedEvents: typeof snapshot.droppedEvents === "number" ? snapshot.droppedEvents : 0,
     counters: snapshot.counters && typeof snapshot.counters === "object" ? snapshot.counters : {},
     events: Array.isArray(snapshot.events) ? snapshot.events : [],
-    profiles: buildDiagnosticProfiles(Array.isArray(snapshot.events) ? snapshot.events : []),
+    profiles:
+      snapshot.profiles && typeof snapshot.profiles === "object"
+        ? (snapshot.profiles as TabberDiagnosticsSnapshot["profiles"])
+        : buildDiagnosticProfiles(Array.isArray(snapshot.events) ? snapshot.events : []),
   };
 }
 
@@ -160,7 +163,7 @@ export async function recordExtensionDiagnosticLocally(event: ExtensionDiagnosti
       droppedEvents,
       counters,
       events,
-      profiles: buildDiagnosticProfiles(events),
+      profiles: addDiagnosticEventToProfiles(snapshot.profiles, nextEvent),
     };
   });
 }
@@ -189,10 +192,6 @@ export async function exportExtensionDiagnostics(): Promise<TabberDiagnosticsSna
   return readSnapshot();
 }
 
-function nowMs(): number {
-  return typeof performance !== "undefined" ? performance.now() : Date.now();
-}
-
 function mergeDetail(
   base: Record<string, string | number | boolean | null> | undefined,
   extra: Record<string, string | number | boolean | null> | undefined
@@ -211,29 +210,30 @@ export async function profileExtensionDiagnosticStep<T>(
   },
   run: () => Promise<T> | T
 ): Promise<T> {
-  const startedAt = nowMs();
+  const { onSuccess, onError, ...baseEvent } = event;
+  const startedAt = highResNowMs();
 
   try {
     const result = await run();
-    const successFields = event.onSuccess?.(result);
+    const successFields = onSuccess?.(result);
     await recordExtensionDiagnostic({
-      ...event,
+      ...baseEvent,
       ...successFields,
-      detail: mergeDetail(event.detail, successFields?.detail),
+      detail: mergeDetail(baseEvent.detail, successFields?.detail),
       status: "success",
-      durationMs: nowMs() - startedAt,
+      durationMs: highResNowMs() - startedAt,
     });
     return result;
   } catch (error) {
-    const errorFields = event.onError?.(error);
+    const errorFields = onError?.(error);
     await recordExtensionDiagnostic({
-      ...event,
+      ...baseEvent,
       ...errorFields,
       detail: mergeDetail(errorFields?.detail, {
         message: error instanceof Error ? error.message : String(error),
       }),
       status: "error",
-      durationMs: nowMs() - startedAt,
+      durationMs: highResNowMs() - startedAt,
     });
     throw error;
   }

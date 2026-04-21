@@ -5,6 +5,7 @@ import {
   TABBER_YJS_ROOT_DOC_NAME,
   tabberWorkspaceDocName,
 } from "@tabber/shared";
+import { recordExtensionDiagnostic } from "./diagnostics";
 
 export interface TabberSyncConfig {
   enabled: boolean;
@@ -49,11 +50,16 @@ type InternalHandle = TabberYjsDocHandle & {
 
 let syncConfig: TabberSyncConfig = { enabled: false, serverUrl: "", token: "" };
 let syncOwnerActive = false;
+let lastSyncActivityAt = Date.now();
 
 let rootHandle: InternalHandle | null = null;
 const workspaceHandles = new Map<string, InternalHandle>();
 const wsProviderOrigins = new WeakSet<object>();
 const BOOTSTRAP_TIMEOUT_MS = 5_000;
+
+function markSyncActivity(): void {
+  lastSyncActivityAt = Date.now();
+}
 
 function normalizeServerUrl(raw: string): string {
   return raw.replace(/\/+$/, "");
@@ -119,6 +125,7 @@ function isWsProviderOrigin(origin: unknown): boolean {
 
 function destroyProvider(handle: InternalHandle): void {
   if (!handle.wsProvider) return;
+  markSyncActivity();
   handle.wsProvider.destroy();
   handle.wsProvider = null;
   handle.wsServerUrl = null;
@@ -132,12 +139,26 @@ function ensureProvider(handle: InternalHandle, config: TabberSyncConfig): void 
       connect: false,
       params: { token: config.token },
     });
+    handle.wsProvider.on("status", () => {
+      markSyncActivity();
+    });
+    handle.wsProvider.on("sync", () => {
+      markSyncActivity();
+    });
+    handle.wsProvider.on("connection-close", () => {
+      markSyncActivity();
+    });
+    handle.wsProvider.on("connection-error", () => {
+      markSyncActivity();
+    });
     wsProviderOrigins.add(handle.wsProvider as object);
     handle.wsServerUrl = desiredUrl;
+    markSyncActivity();
     return;
   }
 
   handle.wsProvider.params = { token: config.token };
+  markSyncActivity();
 }
 
 async function bootstrapHandleFromServer(
@@ -148,6 +169,8 @@ async function bootstrapHandleFromServer(
   if (handle.bootstrapPromise) return handle.bootstrapPromise;
 
   handle.bootstrapPromise = (async () => {
+    markSyncActivity();
+    const startedAt = Date.now();
     const bootstrapUrl = new URL(tabberBootstrapUrlFromWsSyncBaseUrl(config.serverUrl));
     bootstrapUrl.searchParams.set("docName", handle.docName);
 
@@ -176,23 +199,77 @@ async function bootstrapHandleFromServer(
       const payload = (await response.json()) as {
         updateBase64?: string | null;
       };
-      if (!payload.updateBase64) return false;
+      if (!payload.updateBase64) {
+        await recordExtensionDiagnostic({
+          operation: "sync.bootstrap",
+          status: "success",
+          durationMs: Date.now() - startedAt,
+          ids: {
+            docName: handle.docName,
+          },
+          bytes: {
+            returned: 0,
+          },
+          noOp: true,
+        });
+        return false;
+      }
 
       const update = fromBase64(payload.updateBase64);
-      if (update.length === 0) return false;
+      if (update.length === 0) {
+        await recordExtensionDiagnostic({
+          operation: "sync.bootstrap",
+          status: "success",
+          durationMs: Date.now() - startedAt,
+          ids: {
+            docName: handle.docName,
+          },
+          bytes: {
+            returned: 0,
+          },
+          noOp: true,
+        });
+        return false;
+      }
 
       Y.applyUpdate(handle.doc, update, createOrigin("bootstrap-remote"));
+      markSyncActivity();
+      await recordExtensionDiagnostic({
+        operation: "sync.bootstrap",
+        status: "success",
+        durationMs: Date.now() - startedAt,
+        ids: {
+          docName: handle.docName,
+        },
+        bytes: {
+          returned: update.length,
+          stateVector: stateVector.length,
+        },
+      });
       return true;
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") {
         throw new Error(`Bootstrap timed out after ${BOOTSTRAP_TIMEOUT_MS}ms for ${handle.docName}`);
       }
+      await recordExtensionDiagnostic({
+        operation: "sync.bootstrap",
+        status: "error",
+        durationMs: Date.now() - startedAt,
+        ids: {
+          docName: handle.docName,
+        },
+        detail: {
+          message: error instanceof Error ? error.message : String(error),
+        },
+      });
       throw error;
     } finally {
       clearTimeout(timeoutId);
+      markSyncActivity();
     }
   })().finally(() => {
     handle.bootstrapPromise = null;
+    markSyncActivity();
   });
 
   return handle.bootstrapPromise;
@@ -228,6 +305,7 @@ async function ensureHandleSyncState(handle: InternalHandle): Promise<void> {
     if (!handle.syncStatePromise && handle.appliedSyncStateKey === desiredKey) return;
 
     if (!handle.syncStatePromise) {
+      markSyncActivity();
       const configSnapshot = {
         enabled: syncConfig.enabled,
         serverUrl: syncConfig.serverUrl,
@@ -241,6 +319,7 @@ async function ensureHandleSyncState(handle: InternalHandle): Promise<void> {
         })
         .finally(() => {
           handle.syncStatePromise = null;
+          markSyncActivity();
         });
     }
 
@@ -363,6 +442,18 @@ export async function setTabberSyncConfig(next: TabberSyncConfig): Promise<void>
 
   const handles = [rootHandle, ...workspaceHandles.values()].filter((handle): handle is InternalHandle => !!handle);
   await Promise.all(handles.map((handle) => ensureHandleSyncState(handle)));
+
+  await recordExtensionDiagnostic({
+    operation: "sync.config",
+    status: "success",
+    counts: {
+      enabled: syncConfig.enabled ? 1 : 0,
+      handles: handles.length,
+    },
+    detail: {
+      serverUrl: syncConfig.serverUrl,
+    },
+  });
 }
 
 export function getTabberSyncConfig(): TabberSyncConfig {
@@ -372,6 +463,14 @@ export function getTabberSyncConfig(): TabberSyncConfig {
 export async function setTabberSyncOwnerActive(next: boolean): Promise<void> {
   if (syncOwnerActive === next) return;
   syncOwnerActive = next;
+
+  await recordExtensionDiagnostic({
+    operation: "sync.owner",
+    status: "success",
+    counts: {
+      active: next ? 1 : 0,
+    },
+  });
 }
 
 export function tabberWsSyncBaseUrlFromServerBaseUrl(serverBaseUrl: string): string {
@@ -408,4 +507,64 @@ export async function getWorkspaceDocHandle(
   workspaceId: string
 ): Promise<TabberYjsDocHandle> {
   return getOrCreateWorkspaceHandle(workspaceId);
+}
+
+export function getTabberSyncDebugState(): {
+  ownerActive: boolean;
+  configEnabled: boolean;
+  rootHandleReady: boolean;
+  workspaceHandles: string[];
+  bootstrapInFlightDocs: string[];
+  syncStateInFlightDocs: string[];
+  providerConnectingDocs: string[];
+  providerConnectedDocs: string[];
+  providerPendingSyncDocs: string[];
+  providerSyncedDocs: string[];
+  lastActivityAt: number;
+} {
+  const handles = [
+    ...(rootHandle ? [rootHandle] : []),
+    ...workspaceHandles.values(),
+  ];
+
+  return {
+    ownerActive: syncOwnerActive,
+    configEnabled: syncConfig.enabled,
+    rootHandleReady: rootHandle !== null,
+    workspaceHandles: Array.from(workspaceHandles.keys()),
+    bootstrapInFlightDocs: handles.filter((handle) => handle.bootstrapPromise !== null).map((handle) => handle.docName),
+    syncStateInFlightDocs: handles.filter((handle) => handle.syncStatePromise !== null).map((handle) => handle.docName),
+    providerConnectingDocs: handles
+      .filter((handle) => handle.wsProvider?.wsconnecting)
+      .map((handle) => handle.docName),
+    providerConnectedDocs: handles.filter((handle) => handle.wsProvider?.wsconnected).map((handle) => handle.docName),
+    providerPendingSyncDocs: handles
+      .filter((handle) => handle.wsProvider && handle.wsProvider.shouldConnect !== false && !handle.wsProvider.synced)
+      .map((handle) => handle.docName),
+    providerSyncedDocs: handles.filter((handle) => handle.wsProvider?.synced).map((handle) => handle.docName),
+    lastActivityAt: lastSyncActivityAt,
+  };
+}
+
+export async function resetTabberYjsForTests(): Promise<void> {
+  const handles = [rootHandle, ...workspaceHandles.values()].filter((handle): handle is InternalHandle => !!handle);
+
+  for (const handle of handles) {
+    destroyProvider(handle);
+    const persistence = handle.persistence as IndexeddbPersistence & {
+      clearData?: () => Promise<void>;
+      destroy?: () => Promise<void>;
+    };
+
+    if (typeof persistence.clearData === "function") {
+      await persistence.clearData();
+    } else if (typeof persistence.destroy === "function") {
+      await persistence.destroy();
+    }
+
+    handle.doc.destroy();
+  }
+
+  rootHandle = null;
+  workspaceHandles.clear();
 }

@@ -56,6 +56,8 @@ import { cn } from "@/lib/utils";
 import { setTabberSyncConfig, setTabberSyncOwnerActive, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
 import { SettingsPanel } from "./SettingsPanel";
 
+const TEST_HOOKS_ENABLED = import.meta.env.VITE_TABBER_ENABLE_TEST_HOOKS === "1";
+
 interface CurrentTab {
   id: number;
   title: string;
@@ -186,6 +188,7 @@ function AppContent() {
 
   useEffect(() => {
     if (!syncConfigReady) return;
+    if (TEST_HOOKS_ENABLED) return;
     let cancelled = false;
     let stopLease: (() => Promise<void>) | null = null;
 

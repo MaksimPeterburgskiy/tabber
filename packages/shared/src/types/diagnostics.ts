@@ -1,0 +1,68 @@
+export type TabberDiagnosticsComponent = "extension" | "server";
+
+export type TabberDiagnosticsStatus =
+  | "start"
+  | "success"
+  | "error"
+  | "scheduled"
+  | "deferred"
+  | "suppressed"
+  | "info";
+
+export interface TabberDiagnosticsEventFields {
+  runId: string;
+  timestamp: number;
+  component: TabberDiagnosticsComponent;
+  operation: string;
+  status: TabberDiagnosticsStatus;
+  durationMs?: number;
+  cause?: string;
+  ids?: Record<string, string | number | boolean | null>;
+  counts?: Record<string, number>;
+  bytes?: Record<string, number>;
+  noOp?: boolean;
+  detail?: Record<string, string | number | boolean | null>;
+}
+
+export interface TabberDiagnosticsSnapshot {
+  enabled: boolean;
+  runId: string | null;
+  updatedAt: number;
+  droppedEvents: number;
+  counters: Record<string, number>;
+  events: TabberDiagnosticsEventFields[];
+}
+
+export interface TabberSyncBaselineThresholds {
+  localReconcileP95Ms?: number;
+  convergenceP95Ms?: number;
+  reconnectVisibleMs?: number;
+  maxApplyPassesPerRemoteChange?: number;
+}
+
+export interface TabberSyncBaselineScenarioDefinition {
+  name: string;
+  description: string;
+  tags: string[];
+  thresholds?: TabberSyncBaselineThresholds;
+}
+
+export interface TabberSyncBaselineScenarioArtifact {
+  name: string;
+  startedAt: number;
+  finishedAt: number;
+  status: "passed" | "failed";
+  thresholds?: TabberSyncBaselineThresholds;
+  metrics: Record<string, number>;
+  notes?: string[];
+}
+
+export interface TabberSyncBaselineRunArtifact {
+  schemaVersion: 1;
+  runId: string;
+  recordedAt: number;
+  worktreeName: string;
+  scenario: TabberSyncBaselineScenarioArtifact;
+  extension: Record<string, TabberDiagnosticsSnapshot>;
+  server?: TabberDiagnosticsSnapshot;
+}

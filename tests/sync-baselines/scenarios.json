@@ -1,0 +1,46 @@
+[
+  {
+    "name": "two-profile-convergence",
+    "description": "Create, navigate, pin, move, and close changes converge across linked windows.",
+    "tags": ["convergence", "linked-window", "baseline"],
+    "thresholds": {
+      "localReconcileP95Ms": 500,
+      "convergenceP95Ms": 2000,
+      "maxApplyPassesPerRemoteChange": 2
+    }
+  },
+  {
+    "name": "restart-reconnect-bootstrap",
+    "description": "Closing and reopening one profile reboots local state and re-bootstrap converges without data loss.",
+    "tags": ["restart", "bootstrap", "reconnect"],
+    "thresholds": {
+      "reconnectVisibleMs": 5000,
+      "maxApplyPassesPerRemoteChange": 2
+    }
+  },
+  {
+    "name": "large-bootstrap-medium",
+    "description": "A medium seeded workspace bootstraps and converges without runaway retries.",
+    "tags": ["bootstrap", "medium", "load"],
+    "thresholds": {
+      "reconnectVisibleMs": 5000
+    }
+  },
+  {
+    "name": "large-bootstrap-heavy",
+    "description": "A heavy seeded workspace bootstraps and converges without runaway retries.",
+    "tags": ["bootstrap", "heavy", "load"],
+    "thresholds": {
+      "reconnectVisibleMs": 5000
+    }
+  },
+  {
+    "name": "concurrent-edits",
+    "description": "Both profiles make edits and eventually converge on the same linked group state.",
+    "tags": ["concurrency", "convergence"],
+    "thresholds": {
+      "convergenceP95Ms": 2000,
+      "maxApplyPassesPerRemoteChange": 2
+    }
+  }
+]

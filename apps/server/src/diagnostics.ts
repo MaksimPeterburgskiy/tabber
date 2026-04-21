@@ -1,4 +1,4 @@
-import { addDiagnosticEventToProfiles, highResNowMs } from "@tabber/shared";
+import { addDiagnosticEventToProfiles, elapsedHighResMs, highResNowMs } from "@tabber/shared";
 import type { TabberDiagnosticsEventFields, TabberDiagnosticsSnapshot } from "@tabber/shared";
 
 const TEST_HOOKS_ENABLED = process.env.TABBER_ENABLE_TEST_HOOKS === "1";
@@ -95,7 +95,7 @@ export async function profileServerDiagnosticStep<T>(
       ...successFields,
       detail: mergeDetail(baseEvent.detail, successFields?.detail),
       status: "success",
-      durationMs: highResNowMs() - startedAt,
+      durationMs: elapsedHighResMs(startedAt),
     });
     return result;
   } catch (error) {
@@ -107,7 +107,7 @@ export async function profileServerDiagnosticStep<T>(
         message: error instanceof Error ? error.message : String(error),
       }),
       status: "error",
-      durationMs: highResNowMs() - startedAt,
+      durationMs: elapsedHighResMs(startedAt),
     });
     throw error;
   }

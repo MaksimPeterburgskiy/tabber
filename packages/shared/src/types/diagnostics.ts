@@ -53,6 +53,8 @@ export interface TabberDiagnosticsSnapshot {
   droppedEvents: number;
   counters: Record<string, number>;
   events: TabberDiagnosticsEventFields[];
+  profileVersion?: number;
+  profileStateVersion?: number;
   profiles: Record<string, TabberDiagnosticsProfileSummary>;
 }
 

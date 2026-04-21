@@ -7,6 +7,7 @@ import type {
   WorkspaceVisit,
 } from "@tabber/shared";
 import {
+  elapsedHighResMs,
   highResNowMs,
   TABBER_YJS_ROOT_WORKSPACES_MAP_KEY,
   TABBER_YJS_WORKSPACE_GROUPS_MAP_KEY,
@@ -567,7 +568,7 @@ async function findWorkspaceForTabEntryId(
 async function materializeRootOnce(cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE): Promise<void> {
   rootMaterializeRunningCount += 1;
   try {
-    const startedAt = Date.now();
+    const startedAt = highResNowMs();
     const root = await getRootDocHandle();
     const yWorkspaces = getRootWorkspaceMap(root.doc);
 
@@ -625,7 +626,7 @@ async function materializeRootOnce(cause: TabberDocUpdateCause = DEFAULT_UPDATE_
     await recordExtensionDiagnostic({
       operation: "materialize.root",
       status: "success",
-      durationMs: Date.now() - startedAt,
+      durationMs: elapsedHighResMs(startedAt),
       cause: cause.reason ?? cause.source,
       counts: {
         workspaces: desired.length,
@@ -685,7 +686,7 @@ async function materializeWorkspaceOnce(
 ): Promise<void> {
   incrementWorkspaceMaterializeRunning(workspaceId);
   try {
-    const startedAt = Date.now();
+    const startedAt = highResNowMs();
     const ws = await getWorkspaceDocHandle(workspaceId);
     const yGroups = getWorkspaceGroupsMap(ws.doc);
     const yTabs = getWorkspaceTabsMap(ws.doc);
@@ -811,7 +812,7 @@ async function materializeWorkspaceOnce(
     await recordExtensionDiagnostic({
       operation: "materialize.workspace",
       status: "success",
-      durationMs: Date.now() - startedAt,
+      durationMs: elapsedHighResMs(startedAt),
       cause: cause.reason ?? cause.source,
       ids: {
         workspaceId,
@@ -1010,7 +1011,7 @@ async function startYjsMaterializer(): Promise<void> {
   if (materializerActive) return;
   materializerActive = true;
   const activationId = ++materializerActivationId;
-  const startedAt = Date.now();
+  const startedAt = highResNowMs();
 
   await ensureYjsStorageReady();
   if (!materializerActive || activationId !== materializerActivationId) return;
@@ -1041,7 +1042,7 @@ async function startYjsMaterializer(): Promise<void> {
   await recordExtensionDiagnostic({
     operation: "materializer.start",
     status: "success",
-    durationMs: Date.now() - startedAt,
+    durationMs: elapsedHighResMs(startedAt),
     counts: {
       activationId,
     },
@@ -1980,7 +1981,7 @@ export async function createEmptyLinkedTabGroupInNewWindow(params: {
 }
 
 export async function syncTabGroupFromWindow(browserWindowId: number, groupId: string): Promise<void> {
-  const startedAt = Date.now();
+  const startedAt = highResNowMs();
   await ensureYjsStorageReady();
   const resolved = await findWorkspaceForGroupId(groupId);
   const group = resolved.group;
@@ -2210,7 +2211,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   await recordExtensionDiagnostic({
     operation: "reconcile.sync-window",
     status: "success",
-    durationMs: Date.now() - startedAt,
+    durationMs: elapsedHighResMs(startedAt),
     cause: "sync-window",
     ids: {
       windowId: browserWindowId,

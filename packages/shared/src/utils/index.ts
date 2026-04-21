@@ -18,6 +18,10 @@ export function highResNowMs(): number {
   return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
 
+export function elapsedHighResMs(startedAtMs: number, endedAtMs: number = highResNowMs()): number {
+  return Math.max(endedAtMs - startedAtMs, 0);
+}
+
 export function normalizeUrl(rawUrl: string): string | null {
   try {
     const url = new URL(rawUrl);

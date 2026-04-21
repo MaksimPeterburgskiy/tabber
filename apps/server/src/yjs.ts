@@ -6,7 +6,7 @@ import * as decoding from "lib0/decoding";
 import path from "node:path";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
-import { highResNowMs } from "@tabber/shared";
+import { elapsedHighResMs, highResNowMs } from "@tabber/shared";
 import { profileServerDiagnosticStep, recordServerDiagnostic } from "./diagnostics";
 import { shouldFinalizeDocAfterDisconnect } from "./bootstrap";
 
@@ -45,7 +45,7 @@ function encodeDocState(doc: WSSharedDoc, cause: string): Uint8Array {
     operation: "persist.encode",
     profileKey: `persist.encode.${cause}`,
     status: "success",
-    durationMs: highResNowMs() - startedAt,
+    durationMs: elapsedHighResMs(startedAt),
     cause,
     ids: {
       docName: doc.name,
@@ -77,12 +77,12 @@ function enqueuePersistWrite(docName: string, state: Uint8Array): Promise<void> 
   const next = previous
     .catch(() => undefined)
     .then(async () => {
-      const startedAt = Date.now();
+      const startedAt = highResNowMs();
       await writePersistedState(docName, state);
       recordServerDiagnostic({
         operation: "persist.flush",
         status: "success",
-        durationMs: Date.now() - startedAt,
+        durationMs: elapsedHighResMs(startedAt),
         ids: {
           docName,
         },
@@ -255,19 +255,20 @@ function finalizeDocIfIdle(doc: WSSharedDoc): void {
 
   recordServerDiagnostic({
     operation: "persist.finalize-on-disconnect",
+    profileKey: "persist.finalize-on-disconnect.start",
     status: "start",
     ids: {
       docName: doc.name,
     },
   });
 
-  const startedAt = Date.now();
+  const startedAt = highResNowMs();
   const finalizePromise = flushPersistNow(doc)
     .then(() => {
       recordServerDiagnostic({
         operation: "persist.finalize-on-disconnect",
         status: "success",
-        durationMs: Date.now() - startedAt,
+        durationMs: elapsedHighResMs(startedAt),
         ids: {
           docName: doc.name,
         },
@@ -284,7 +285,7 @@ function finalizeDocIfIdle(doc: WSSharedDoc): void {
       recordServerDiagnostic({
         operation: "persist.finalize-on-disconnect",
         status: "error",
-        durationMs: Date.now() - startedAt,
+        durationMs: elapsedHighResMs(startedAt),
         ids: {
           docName: doc.name,
         },

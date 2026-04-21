@@ -26,6 +26,7 @@ import type { TabberDocUpdateCause } from "./yjs";
 import { broadcastDbInvalidated } from "./dbBroadcast";
 import { recordExtensionDiagnostic } from "./diagnostics";
 import { diffWorkspaceListenerIds, mergeMaterializerCause, DEFAULT_UPDATE_CAUSE } from "./materializerPlan";
+import { getTabNavigationUrl } from "./browserTabs";
 import { planTabGroupReconcile } from "./reconcilePlan";
 import { syncWindowFromTabGroup } from "./windowAutoUpdate";
 
@@ -1590,7 +1591,10 @@ async function isWindowReusable(browserWindowId: number): Promise<boolean> {
 
   // Check if window has any syncable tabs
   const tabs = await browser.tabs.query({ windowId: browserWindowId });
-  const syncableTabs = tabs.filter((t) => t.url && isSyncableTabUrl(t.url));
+  const syncableTabs = tabs.filter((t) => {
+    const url = getTabNavigationUrl(t);
+    return url ? isSyncableTabUrl(url) : false;
+  });
   return syncableTabs.length === 0;
 }
 
@@ -1684,7 +1688,10 @@ export async function openTabGroup(
   const browserTabs = await browser.tabs.query({ windowId });
 
   const createdSyncableTabs = (browserTabs ?? [])
-    .filter((t: Browser.tabs.Tab) => (t.url ? isSyncableTabUrl(t.url) : false))
+    .filter((t: Browser.tabs.Tab) => {
+      const url = getTabNavigationUrl(t);
+      return url ? isSyncableTabUrl(url) : false;
+    })
     .sort((a: Browser.tabs.Tab, b: Browser.tabs.Tab) => (a.index ?? 0) - (b.index ?? 0))
     .slice(0, tabEntries.length);
 
@@ -1872,14 +1879,17 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
 
   const browserTabs = await browser.tabs.query({ windowId: browserWindowId });
   const syncedTabs = browserTabs
-    .filter((t) => t.id !== undefined && t.url && isSyncableTabUrl(t.url))
+    .filter((t) => {
+      const url = getTabNavigationUrl(t);
+      return t.id !== undefined && !!url && isSyncableTabUrl(url);
+    })
     .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 
   const { generateId, now } = await import("@tabber/shared");
   const timestamp = now();
 
   const snapshotTabs = syncedTabs.map((t, position) => ({
-    url: t.url!,
+    url: getTabNavigationUrl(t)!,
     title: t.title || "Untitled",
     favicon: t.favIconUrl,
     pinned: t.pinned || false,
@@ -1911,17 +1921,18 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
 
   const plan = planTabGroupReconcile({
     browserTabs: syncedTabs
-      .map((tab) =>
-        tab.id && tab.url
+      .map((tab) => {
+        const url = getTabNavigationUrl(tab);
+        return tab.id && url
           ? {
               browserTabId: tab.id,
-              url: tab.url,
+              url,
               title: tab.title || "Untitled",
               favicon: tab.favIconUrl,
               pinned: tab.pinned || false,
             }
-          : null
-      )
+          : null;
+      })
       .filter((tab): tab is NonNullable<typeof tab> => tab !== null),
     previousOrder,
     previousEntriesById,

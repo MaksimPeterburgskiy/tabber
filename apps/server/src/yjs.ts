@@ -6,6 +6,8 @@ import * as decoding from "lib0/decoding";
 import path from "node:path";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
+import { recordServerDiagnostic } from "./diagnostics";
+import { shouldFinalizeDocAfterDisconnect } from "./bootstrap";
 
 const messageSync = 0;
 const messageAwareness = 1;
@@ -51,7 +53,21 @@ function enqueuePersistWrite(docName: string, state: Uint8Array): Promise<void> 
   const previous = persistWrites.get(docName) ?? Promise.resolve();
   const next = previous
     .catch(() => undefined)
-    .then(() => writePersistedState(docName, state))
+    .then(async () => {
+      const startedAt = Date.now();
+      await writePersistedState(docName, state);
+      recordServerDiagnostic({
+        operation: "persist.flush",
+        status: "success",
+        durationMs: Date.now() - startedAt,
+        ids: {
+          docName,
+        },
+        bytes: {
+          payload: state.length,
+        },
+      });
+    })
     .finally(() => {
       if (persistWrites.get(docName) === next) {
         persistWrites.delete(docName);
@@ -75,10 +91,31 @@ async function flushPersistNow(doc: WSSharedDoc): Promise<void> {
 function schedulePersist(doc: WSSharedDoc): void {
   if (persistTimers.has(doc.name)) return;
 
+  recordServerDiagnostic({
+    operation: "persist.enqueue",
+    status: "scheduled",
+    ids: {
+      docName: doc.name,
+    },
+    counts: {
+      connections: doc.conns.size,
+    },
+  });
+
   const timer = setTimeout(() => {
     persistTimers.delete(doc.name);
     void enqueuePersistWrite(doc.name, Y.encodeStateAsUpdate(doc)).catch((err) => {
       console.error("[Tabber] Failed to persist Yjs doc:", doc.name, err);
+      recordServerDiagnostic({
+        operation: "persist.flush",
+        status: "error",
+        ids: {
+          docName: doc.name,
+        },
+        detail: {
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
     });
   }, PERSIST_DEBOUNCE_MS);
 
@@ -105,7 +142,18 @@ function closeConn(doc: WSSharedDoc, conn: any): void {
     awarenessProtocol.removeAwarenessStates(doc.awareness, Array.from(controlledIds), null);
   }
 
-  if (doc.conns.size === 0) {
+  recordServerDiagnostic({
+    operation: "ws.disconnect",
+    status: "success",
+    ids: {
+      docName: doc.name,
+    },
+    counts: {
+      connections: doc.conns.size,
+    },
+  });
+
+  if (shouldFinalizeDocAfterDisconnect(doc.conns.size, finalizingDocs.has(doc.name))) {
     finalizeDocIfIdle(doc);
   }
 
@@ -182,14 +230,42 @@ function finalizeDocIfIdle(doc: WSSharedDoc): void {
   if (doc.conns.size !== 0) return;
   if (finalizingDocs.has(doc.name)) return;
 
+  recordServerDiagnostic({
+    operation: "persist.finalize-on-disconnect",
+    status: "start",
+    ids: {
+      docName: doc.name,
+    },
+  });
+
   const finalizePromise = flushPersistNow(doc)
     .then(() => {
+      recordServerDiagnostic({
+        operation: "persist.finalize-on-disconnect",
+        status: "success",
+        ids: {
+          docName: doc.name,
+        },
+        counts: {
+          connections: doc.conns.size,
+        },
+      });
       if (doc.conns.size === 0 && docs.get(doc.name) === doc) {
         docs.delete(doc.name);
       }
     })
     .catch((err) => {
       console.error("[Tabber] Failed to flush Yjs doc on disconnect:", doc.name, err);
+      recordServerDiagnostic({
+        operation: "persist.finalize-on-disconnect",
+        status: "error",
+        ids: {
+          docName: doc.name,
+        },
+        detail: {
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
     })
     .finally(() => {
       if (finalizingDocs.get(doc.name) === finalizePromise) {
@@ -266,6 +342,17 @@ export async function setupWSConnection(conn: any, docName: string, gc = true): 
     return;
   }
   doc.conns.set(conn, new Set());
+
+  recordServerDiagnostic({
+    operation: "ws.connect",
+    status: "success",
+    ids: {
+      docName,
+    },
+    counts: {
+      connections: doc.conns.size,
+    },
+  });
 
   conn.on("message", (message: ArrayBuffer) => {
     messageListener(conn, doc, new Uint8Array(message));

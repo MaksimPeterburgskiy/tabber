@@ -31,6 +31,10 @@ function getLeaseStorageArea(): StorageAreaLike {
   return sessionArea ?? browser.storage.local;
 }
 
+export async function clearTabberSyncOwnerLeaseForTests(): Promise<void> {
+  await getLeaseStorageArea().remove(SYNC_OWNER_LEASE_KEY);
+}
+
 function createOwnerId(role: TabberSyncOwnerRole): string {
   const rand =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"

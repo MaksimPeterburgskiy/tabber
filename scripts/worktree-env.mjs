@@ -5,6 +5,13 @@ import net from "node:net";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  createPairRuntimePlan,
+  launchPlaywrightBrowser as launchPlaywrightBrowserShared,
+  resetPairProfileDir as resetPairProfileDirShared,
+  waitForFile as waitForFileShared,
+  waitForPort as waitForPortShared,
+} from "./worktree-runtime.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -95,8 +102,8 @@ async function doctorCommand() {
 function runPnpmCommand(args) {
   const info = ensureWorktreeEnv();
   const env = {
-    ...loadEnvFile(ENV_FILE),
     ...process.env,
+    ...loadEnvFile(ENV_FILE),
   };
   const isWindows = process.platform === "win32";
 
@@ -135,20 +142,15 @@ function runPnpmCommand(args) {
 }
 
 async function runExtensionPair() {
-  const info = ensureWorktreeEnv();
-  const env = {
-    ...loadEnvFile(ENV_FILE),
-    ...process.env,
-  };
+  const pairPlan = createPairRuntimePlan();
+  const { info, env } = pairPlan;
   const isWindows = process.platform === "win32";
-  const secondaryWxtPort = info.wxtPort + 1;
-  const secondaryWxtOrigin = `http://localhost:${secondaryWxtPort}`;
 
   console.log(`Using ${info.worktreeName} on ${env.TABBER_SERVER_URL} and ${env.WXT_DEV_ORIGIN}.`);
   console.log("Starting two WXT browser sessions with isolated Chrome profiles for sync testing.");
 
-  resetPairProfileDir(PAIR_PROFILE_A_DIR);
-  resetPairProfileDir(PAIR_PROFILE_B_DIR);
+  resetPairProfileDirShared(pairPlan.primary.profileDir);
+  resetPairProfileDirShared(pairPlan.secondary.profileDir);
 
   activeProcesses = [];
   forwardedSignal = false;
@@ -164,41 +166,30 @@ async function runExtensionPair() {
   };
 
   startExtensionDevSession(
-    {
-      ...env,
-      TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data/profile-a",
-      TABBER_WXT_OUT_DIR: "./.output-pair-a",
-      WXT_DEV_PORT: String(info.wxtPort),
-    },
-    info.wxtPort,
+    pairPlan.primary.env,
+    pairPlan.primary.port,
     isWindows,
-    "A",
+    pairPlan.primary.label,
     cleanupSignals,
     fail
   );
 
   try {
-    await waitForPort(String(info.wxtPort), 15000);
-    await waitForFile(path.join(ROOT_DIR, "apps/extension/.output-pair-a/chrome-mv3-dev/manifest.json"), 15000);
+    await waitForPortShared(String(pairPlan.primary.port), 15000);
+    await waitForFileShared(path.join(pairPlan.primary.buildDir, "manifest.json"), 15000);
     console.log("Opened Chrome profile A through WXT.");
 
     startExtensionDevSession(
-      {
-        ...env,
-        TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data/profile-b",
-        TABBER_WXT_OUT_DIR: "./.output-pair-b",
-        WXT_DEV_ORIGIN: secondaryWxtOrigin,
-        WXT_DEV_PORT: String(secondaryWxtPort),
-      },
-      secondaryWxtPort,
+      pairPlan.secondary.env,
+      pairPlan.secondary.port,
       isWindows,
-      "B",
+      pairPlan.secondary.label,
       cleanupSignals,
       fail
     );
 
-    await waitForPort(String(secondaryWxtPort), 15000);
-    await waitForFile(path.join(ROOT_DIR, "apps/extension/.output-pair-b/chrome-mv3-dev/manifest.json"), 15000);
+    await waitForPortShared(String(pairPlan.secondary.port), 15000);
+    await waitForFileShared(path.join(pairPlan.secondary.buildDir, "manifest.json"), 15000);
     console.log("Opened Chrome sync pair through WXT.");
   } catch (error) {
     fail("Failed to start the Chrome sync pair.", error);
@@ -206,20 +197,15 @@ async function runExtensionPair() {
 }
 
 async function runExtensionPairWithPlaywright() {
-  const info = ensureWorktreeEnv();
-  const env = {
-    ...loadEnvFile(ENV_FILE),
-    ...process.env,
-  };
+  const pairPlan = createPairRuntimePlan({ browserDisabled: true });
+  const { info, env } = pairPlan;
   const isWindows = process.platform === "win32";
-  const secondaryWxtPort = info.wxtPort + 1;
-  const secondaryWxtOrigin = `http://localhost:${secondaryWxtPort}`;
 
   console.log(`Using ${info.worktreeName} on ${env.TABBER_SERVER_URL} and ${env.WXT_DEV_ORIGIN}.`);
   console.log("Starting two Playwright Chromium sessions with isolated profiles for sync testing.");
 
-  resetPairProfileDir(PAIR_PROFILE_A_DIR);
-  resetPairProfileDir(PAIR_PROFILE_B_DIR);
+  resetPairProfileDirShared(pairPlan.primary.profileDir);
+  resetPairProfileDirShared(pairPlan.secondary.profileDir);
 
   activeProcesses = [];
   activePlaywrightContexts = [];
@@ -238,61 +224,42 @@ async function runExtensionPairWithPlaywright() {
   };
 
   startExtensionDevSession(
-    {
-      ...env,
-      TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data/profile-a",
-      TABBER_WXT_DISABLE_BROWSER: "1",
-      TABBER_WXT_OUT_DIR: "./.output-pair-a",
-      WXT_DEV_PORT: String(info.wxtPort),
-    },
-    info.wxtPort,
+    pairPlan.primary.env,
+    pairPlan.primary.port,
     isWindows,
-    "A",
+    pairPlan.primary.label,
     cleanupSignals,
     fail
   );
 
   try {
-    await waitForPort(String(info.wxtPort), 15000);
-    await waitForFile(path.join(getExtensionBuildDir({
-      TABBER_WXT_OUT_DIR: "./.output-pair-a",
-    }), "manifest.json"), 15000);
-    await launchPlaywrightBrowser({
-      buildDir: getExtensionBuildDir({
-        TABBER_WXT_OUT_DIR: "./.output-pair-a",
-      }),
-      label: "A",
-      profileDir: PAIR_PROFILE_A_DIR,
+    await waitForPortShared(String(pairPlan.primary.port), 15000);
+    await waitForFileShared(path.join(pairPlan.primary.buildDir, "manifest.json"), 15000);
+    const primaryBrowser = await launchPlaywrightBrowserShared({
+      buildDir: pairPlan.primary.buildDir,
+      label: pairPlan.primary.label,
+      profileDir: pairPlan.primary.profileDir,
     });
+    activePlaywrightContexts.push(primaryBrowser.context);
     console.log("Opened Playwright Chromium profile A.");
 
     startExtensionDevSession(
-      {
-        ...env,
-        TABBER_CHROME_PROFILE_DIR: "./.wxt/chrome-data/profile-b",
-        TABBER_WXT_DISABLE_BROWSER: "1",
-        TABBER_WXT_OUT_DIR: "./.output-pair-b",
-        WXT_DEV_ORIGIN: secondaryWxtOrigin,
-        WXT_DEV_PORT: String(secondaryWxtPort),
-      },
-      secondaryWxtPort,
+      pairPlan.secondary.env,
+      pairPlan.secondary.port,
       isWindows,
-      "B",
+      pairPlan.secondary.label,
       cleanupSignals,
       fail
     );
 
-    await waitForPort(String(secondaryWxtPort), 15000);
-    await waitForFile(path.join(getExtensionBuildDir({
-      TABBER_WXT_OUT_DIR: "./.output-pair-b",
-    }), "manifest.json"), 15000);
-    await launchPlaywrightBrowser({
-      buildDir: getExtensionBuildDir({
-        TABBER_WXT_OUT_DIR: "./.output-pair-b",
-      }),
-      label: "B",
-      profileDir: PAIR_PROFILE_B_DIR,
+    await waitForPortShared(String(pairPlan.secondary.port), 15000);
+    await waitForFileShared(path.join(pairPlan.secondary.buildDir, "manifest.json"), 15000);
+    const secondaryBrowser = await launchPlaywrightBrowserShared({
+      buildDir: pairPlan.secondary.buildDir,
+      label: pairPlan.secondary.label,
+      profileDir: pairPlan.secondary.profileDir,
     });
+    activePlaywrightContexts.push(secondaryBrowser.context);
     console.log("Opened Playwright Chromium sync pair.");
   } catch (error) {
     fail("Failed to start the Playwright Chromium sync pair.", error);
@@ -302,8 +269,8 @@ async function runExtensionPairWithPlaywright() {
 async function runWorktreeDevWithPlaywright() {
   const info = ensureWorktreeEnv();
   const env = {
-    ...loadEnvFile(ENV_FILE),
     ...process.env,
+    ...loadEnvFile(ENV_FILE),
   };
   const isWindows = process.platform === "win32";
 
@@ -713,24 +680,46 @@ function checkPort(portValue) {
 
 function waitForPort(portValue, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
+  const port = parseInt(portValue, 10);
+  const hosts = ["127.0.0.1", "localhost", "::1"];
 
   return new Promise((resolve, reject) => {
-    const check = async () => {
-      const state = await checkPort(portValue);
-      if (state === "busy") {
-        resolve();
-        return;
-      }
+    const check = () => {
+      let pending = hosts.length;
+      let settled = false;
 
-      if (Date.now() >= deadline) {
-        reject(new Error(`Timed out waiting for port ${portValue}`));
-        return;
-      }
+      const retry = () => {
+        if (settled) return;
+        if (Date.now() >= deadline) {
+          reject(new Error(`Timed out waiting for port ${portValue}`));
+          return;
+        }
+        setTimeout(check, 200);
+      };
 
-      setTimeout(check, 200);
+      for (const host of hosts) {
+        const socket = net.createConnection({ host, port });
+        const onFailure = () => {
+          socket.destroy();
+          pending -= 1;
+          if (pending === 0) retry();
+        };
+
+        socket.once("connect", () => {
+          if (settled) {
+            socket.end();
+            return;
+          }
+          settled = true;
+          socket.end();
+          resolve();
+        });
+        socket.once("error", onFailure);
+        socket.setTimeout(1_000, onFailure);
+      }
     };
 
-    void check();
+    check();
   });
 }
 
@@ -791,16 +780,26 @@ async function launchPlaywrightBrowser({ buildDir, label, profileDir }) {
     await page.goto("about:blank");
   }
 
-  const serviceWorker =
-    context.serviceWorkers()[0] ??
-    (await context.waitForEvent("serviceworker", { timeout: 15000 }).catch(() => null));
-
+  let serviceWorker = context.serviceWorkers()[0];
   if (!serviceWorker) {
-    console.warn(`[Tabber] Playwright profile ${label} did not expose an extension service worker yet.`);
-    return context;
+    try {
+      serviceWorker = await context.waitForEvent("serviceworker", { timeout: 15000 });
+    } catch {
+      await context.close().catch(() => {});
+      throw new Error(
+        `[Tabber] Playwright profile ${label} never exposed an extension service worker. ` +
+          `The extension id could not be resolved from ${buildDir}.`
+      );
+    }
   }
 
   const extensionId = new URL(serviceWorker.url()).host;
+  if (!extensionId) {
+    await context.close().catch(() => {});
+    throw new Error(
+      `[Tabber] Playwright profile ${label} exposed a service worker, but the extension id could not be resolved.`
+    );
+  }
   console.log(`[Tabber] Playwright profile ${label} dashboard URL: chrome-extension://${extensionId}/dashboard.html`);
 
   return context;

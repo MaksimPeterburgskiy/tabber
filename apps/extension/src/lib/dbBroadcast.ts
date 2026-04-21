@@ -11,6 +11,7 @@ type DbInvalidatedMessage = {
 const CHANNEL_NAME = "tabber:db";
 
 let channel: BroadcastChannel | null = null;
+const localSubscribers = new Set<(message: DbInvalidatedMessage) => void>();
 
 function getChannel(): BroadcastChannel | null {
   if (typeof BroadcastChannel === "undefined") return null;
@@ -19,20 +20,31 @@ function getChannel(): BroadcastChannel | null {
 }
 
 export function broadcastDbInvalidated(message: Omit<DbInvalidatedMessage, "type" | "at">): void {
+  const payload = {
+    type: "tabber:db-invalidated",
+    ...message,
+    at: Date.now(),
+  } satisfies DbInvalidatedMessage;
+
+  for (const subscriber of localSubscribers) {
+    subscriber(payload);
+  }
+
   try {
-    getChannel()?.postMessage({
-      type: "tabber:db-invalidated",
-      ...message,
-      at: Date.now(),
-    } satisfies DbInvalidatedMessage);
+    getChannel()?.postMessage(payload);
   } catch {
     // ignore
   }
 }
 
 export function subscribeDbInvalidated(handler: (message: DbInvalidatedMessage) => void): () => void {
+  localSubscribers.add(handler);
   const ch = getChannel();
-  if (!ch) return () => undefined;
+  if (!ch) {
+    return () => {
+      localSubscribers.delete(handler);
+    };
+  }
 
   const onMessage = (event: MessageEvent) => {
     const data = event.data as unknown;
@@ -44,5 +56,8 @@ export function subscribeDbInvalidated(handler: (message: DbInvalidatedMessage) 
   };
 
   ch.addEventListener("message", onMessage);
-  return () => ch.removeEventListener("message", onMessage);
+  return () => {
+    localSubscribers.delete(handler);
+    ch.removeEventListener("message", onMessage);
+  };
 }

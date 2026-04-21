@@ -908,8 +908,24 @@ async function requestAutoUpdate(windowId: number, groupId: string, reason: stri
 }
 
 async function applyGroupToLinkedWindow(windowId: number, groupId: string, reason: string): Promise<void> {
-  const startedAt = Date.now();
+  const requestedAt = Date.now();
+  const alreadyQueued = autoUpdateInWindowQueue.has(windowId);
+  await recordExtensionDiagnostic({
+    operation: "auto-update.request",
+    profileKey: "auto-update.request.linked-window",
+    status: alreadyQueued ? "deferred" : "scheduled",
+    ids: {
+      windowId,
+      groupId,
+    },
+    cause: reason,
+    counts: {
+      queued: alreadyQueued ? 1 : 0,
+    },
+  });
   await runExclusiveAutoUpdateForWindow(windowId, async () => {
+    const startedAt = Date.now();
+    const queuedMs = startedAt - requestedAt;
     try {
       if (isAutoUpdateSuppressedForWindow(windowId)) {
         await recordExtensionDiagnostic({
@@ -920,6 +936,9 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
             groupId,
           },
           cause: reason,
+          counts: {
+            queuedMs,
+          },
         });
         scheduleAutoUpdateRetry(windowId, groupId, reason);
         return;
@@ -948,6 +967,9 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
             groupId,
           },
           cause: reason,
+          counts: {
+            queuedMs,
+          },
         });
       } finally {
         autoUpdateActiveWindows.delete(windowId);
@@ -986,6 +1008,9 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
           groupId,
         },
         cause: reason,
+        counts: {
+          queuedMs,
+        },
         detail: {
           message: err instanceof Error ? err.message : String(err),
         },

@@ -1,4 +1,5 @@
 import type { TabberDiagnosticsSnapshot } from "@tabber/shared";
+import { buildDiagnosticProfiles } from "../../../packages/shared/src/diagnosticProfiles";
 
 function percentile(values: number[], p: number): number {
   if (values.length === 0) {
@@ -39,6 +40,7 @@ export function filterSnapshotToWindow(
     droppedEvents,
     counters,
     events,
+    profiles: buildDiagnosticProfiles(events),
   };
 }
 

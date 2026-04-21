@@ -1,6 +1,7 @@
 // Tabber Background Service Worker
 // Handles pinned tab management, session tracking, and linked-window auto-updating
 
+import { elapsedHighResMs, highResNowMs } from "@tabber/shared";
 import {
     applyTabGroupToWindow,
     createTabGroup,
@@ -908,7 +909,6 @@ async function requestAutoUpdate(windowId: number, groupId: string, reason: stri
 }
 
 async function applyGroupToLinkedWindow(windowId: number, groupId: string, reason: string): Promise<void> {
-  const requestedAt = Date.now();
   const alreadyQueued = autoUpdateInWindowQueue.has(windowId);
   await recordExtensionDiagnostic({
     operation: "auto-update.request",
@@ -923,9 +923,10 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
       queued: alreadyQueued ? 1 : 0,
     },
   });
+  const enqueuedAt = highResNowMs();
   await runExclusiveAutoUpdateForWindow(windowId, async () => {
-    const startedAt = Date.now();
-    const queuedMs = startedAt - requestedAt;
+    const startedAt = highResNowMs();
+    const queuedMs = elapsedHighResMs(enqueuedAt, startedAt);
     try {
       if (isAutoUpdateSuppressedForWindow(windowId)) {
         await recordExtensionDiagnostic({
@@ -961,7 +962,7 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
         await recordExtensionDiagnostic({
           operation: "auto-update.apply",
           status: "success",
-          durationMs: Date.now() - startedAt,
+          durationMs: elapsedHighResMs(startedAt),
           ids: {
             windowId,
             groupId,
@@ -1002,7 +1003,7 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
       await recordExtensionDiagnostic({
         operation: "auto-update.apply",
         status: "error",
-        durationMs: Date.now() - startedAt,
+        durationMs: elapsedHighResMs(startedAt),
         ids: {
           windowId,
           groupId,
@@ -1041,7 +1042,7 @@ async function scheduleAutoUpdateForAllLinked(reason: string): Promise<void> {
 
 // If a window is linked, sync its tab group from the current window state.
 async function reconcileLinkedWindow(windowId: number, reason: string): Promise<void> {
-  const startedAt = Date.now();
+  const startedAt = highResNowMs();
   try {
     const mapping = await getWindowMappingByBrowserId(windowId);
     if (!mapping?.isLinked) return;
@@ -1051,7 +1052,7 @@ async function reconcileLinkedWindow(windowId: number, reason: string): Promise<
     await recordExtensionDiagnostic({
       operation: "reconcile.run",
       status: "success",
-      durationMs: Date.now() - startedAt,
+      durationMs: elapsedHighResMs(startedAt),
       ids: {
         windowId,
         groupId: mapping.groupId,
@@ -1075,7 +1076,7 @@ async function reconcileLinkedWindow(windowId: number, reason: string): Promise<
     await recordExtensionDiagnostic({
       operation: "reconcile.run",
       status: "error",
-      durationMs: Date.now() - startedAt,
+      durationMs: elapsedHighResMs(startedAt),
       ids: {
         windowId,
       },
@@ -1316,7 +1317,7 @@ export default defineBackground(() => {
   const backgroundSyncOwnerLeaseVersion = backgroundSyncOwnerLeaseStartVersion;
 
   const bootstrapPromise = (async () => {
-    const startedAt = Date.now();
+    const startedAt = highResNowMs();
     const bootstrapSteps = [
       {
         label: "configure sync from settings",
@@ -1343,7 +1344,7 @@ export default defineBackground(() => {
     await recordExtensionDiagnostic({
       operation: "background.bootstrap",
       status: failedSteps === 0 ? "success" : "error",
-      durationMs: Date.now() - startedAt,
+      durationMs: elapsedHighResMs(startedAt),
       counts: {
         steps: bootstrapSteps.length,
         failedSteps,

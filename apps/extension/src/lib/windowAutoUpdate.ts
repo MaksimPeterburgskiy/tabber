@@ -1,3 +1,4 @@
+import { elapsedHighResMs, highResNowMs } from "@tabber/shared";
 import { getTabNavigationUrl } from "./browserTabs";
 import { db, getTabEntriesForGroup, getTabGroup } from "./db";
 import { profileExtensionDiagnosticStep, recordExtensionDiagnostic } from "./diagnostics";
@@ -30,37 +31,119 @@ function isSyncableUrl(url: string | undefined): boolean {
   return true;
 }
 
-async function moveTabsBestEffort(tabIds: number[], index: number): Promise<void> {
-  if (tabIds.length === 0) return;
+interface BestEffortTabMutationResult {
+  attemptedCount: number;
+  appliedCount: number;
+  failedCount: number;
+  usedFallback: boolean;
+}
+
+function createEmptyTabMutationResult(): BestEffortTabMutationResult {
+  return {
+    attemptedCount: 0,
+    appliedCount: 0,
+    failedCount: 0,
+    usedFallback: false,
+  };
+}
+
+function isMovedTabResult(value: unknown): value is Browser.tabs.Tab & { id: number } {
+  return !!value && typeof value === "object" && typeof (value as Browser.tabs.Tab).id === "number";
+}
+
+function countMovedTabs(
+  result: Browser.tabs.Tab | Browser.tabs.Tab[] | undefined,
+  requestedTabIds: readonly number[]
+): number {
+  const remainingRequestedIds = new Set(requestedTabIds);
+  const movedTabs = Array.isArray(result) ? result : result ? [result] : [];
+
+  let movedCount = 0;
+  for (const tab of movedTabs) {
+    if (!isMovedTabResult(tab)) continue;
+    if (!remainingRequestedIds.delete(tab.id)) continue;
+    movedCount += 1;
+  }
+
+  return movedCount;
+}
+
+async function moveTabsBestEffort(tabIds: number[], index: number): Promise<BestEffortTabMutationResult> {
+  if (tabIds.length === 0) return createEmptyTabMutationResult();
   try {
-    await browser.tabs.move(tabIds, { index });
+    const movedTabs = countMovedTabs(await browser.tabs.move(tabIds, { index }), tabIds);
+    return {
+      attemptedCount: tabIds.length,
+      appliedCount: movedTabs,
+      failedCount: tabIds.length - movedTabs,
+      usedFallback: false,
+    };
   } catch {
-    const results = await Promise.allSettled(tabIds.map((tabId) => browser.tabs.move(tabId, { index })));
-    for (const result of results) {
-      if (result.status === "rejected" && isTabsCannotBeEditedError(result.reason)) throw result.reason;
+    let appliedCount = 0;
+    let failedCount = 0;
+    let nextIndex = index;
+
+    for (const tabId of tabIds) {
+      try {
+        const movedTabs = countMovedTabs(await browser.tabs.move(tabId, { index: nextIndex }), [tabId]);
+        appliedCount += movedTabs;
+        failedCount += 1 - movedTabs;
+        nextIndex += movedTabs;
+      } catch (error) {
+        if (isTabsCannotBeEditedError(error)) throw error;
+        failedCount += 1;
+      }
     }
+
+    return {
+      attemptedCount: tabIds.length,
+      appliedCount,
+      failedCount,
+      usedFallback: true,
+    };
   }
 }
 
-async function removeTabsBestEffort(tabIds: number[]): Promise<void> {
-  if (tabIds.length === 0) return;
+async function removeTabsBestEffort(tabIds: number[]): Promise<BestEffortTabMutationResult> {
+  if (tabIds.length === 0) return createEmptyTabMutationResult();
   try {
     await browser.tabs.remove(tabIds);
+    return {
+      attemptedCount: tabIds.length,
+      appliedCount: tabIds.length,
+      failedCount: 0,
+      usedFallback: false,
+    };
   } catch {
     const results = await Promise.allSettled(tabIds.map((tabId) => browser.tabs.remove(tabId)));
+    let appliedCount = 0;
+    let failedCount = 0;
     for (const result of results) {
-      if (result.status === "rejected" && isTabsCannotBeEditedError(result.reason)) throw result.reason;
+      if (result.status === "fulfilled") {
+        appliedCount += 1;
+        continue;
+      }
+      if (isTabsCannotBeEditedError(result.reason)) throw result.reason;
+      failedCount += 1;
     }
+    return {
+      attemptedCount: tabIds.length,
+      appliedCount,
+      failedCount,
+      usedFallback: true,
+    };
   }
 }
 
 type TabUpdateProperties = Parameters<typeof browser.tabs.update>[1];
 
-async function updateTabBestEffort(tabId: number, update: TabUpdateProperties): Promise<void> {
+async function updateTabBestEffort(tabId: number, update: TabUpdateProperties): Promise<boolean> {
   try {
     await browser.tabs.update(tabId, update);
+    return true;
   } catch (err) {
     if (isTabsCannotBeEditedError(err)) throw err;
+    return false;
   }
 }
 
@@ -71,7 +154,7 @@ async function updateTabBestEffort(tabId: number, update: TabUpdateProperties): 
  * windows converge on remote/Yjs updates.
  */
 export async function syncWindowFromTabGroup(browserWindowId: number, groupId: string): Promise<void> {
-  const startedAt = Date.now();
+  const startedAt = highResNowMs();
   const group = await getTabGroup(groupId);
   if (!group) throw new Error(`Tab group not found: ${groupId}`);
 
@@ -146,23 +229,34 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
       counts: {
         requestedCreates: plan.createEntries.length,
       },
-      onSuccess: () => ({
+      onSuccess: (result) => ({
         counts: {
-          created: plan.createEntries.length,
+          createdTabs: result.createdTabs,
+          missingIds: result.missingIds,
         },
         noOp: plan.createEntries.length === 0,
       }),
     },
     async () => {
+      let createdTabs = 0;
+      let missingIds = 0;
       for (const entry of plan.createEntries) {
         const created = await browser.tabs.create({
           windowId: browserWindowId,
           url: entry.url,
           active: false,
         });
-        if (created.id === undefined) continue;
+        if (created.id === undefined) {
+          missingIds += 1;
+          continue;
+        }
+        createdTabs += 1;
         assignedTabIdByEntryId.set(entry.id, created.id);
       }
+      return {
+        createdTabs,
+        missingIds,
+      };
     }
   );
 
@@ -178,9 +272,11 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
       counts: {
         requestedRemovals: plan.toRemoveTabIds.length,
       },
-      onSuccess: () => ({
+      onSuccess: (result) => ({
         counts: {
-          removed: plan.toRemoveTabIds.length,
+          removedTabs: result.appliedCount,
+          failedTabs: result.failedCount,
+          fallbackRuns: result.usedFallback ? 1 : 0,
         },
         noOp: plan.toRemoveTabIds.length === 0,
       }),
@@ -211,6 +307,27 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     if (t.id !== undefined) tabById.set(t.id, t);
   }
 
+  const requestedTabUpdates = desiredEntries
+    .map((entry) => {
+      const tabId = assignedTabIdByEntryId.get(entry.id);
+      if (tabId === undefined) return null;
+
+      const tab = tabById.get(tabId);
+      if (!tab) return null;
+
+      const nextUpdate: { tabId: number; url?: string; pinned?: boolean } = { tabId };
+      const currentUrl = getTabNavigationUrl(tab);
+      if (currentUrl && currentUrl !== entry.url) {
+        nextUpdate.url = entry.url;
+      }
+      if (tab.pinned !== entry.pinned) {
+        nextUpdate.pinned = entry.pinned;
+      }
+
+      return nextUpdate.url !== undefined || nextUpdate.pinned !== undefined ? nextUpdate : null;
+    })
+    .filter((update): update is { tabId: number; url?: string; pinned?: boolean } => update !== null);
+
   await profileExtensionDiagnosticStep(
     {
       operation: "browser.tabs.update",
@@ -221,32 +338,57 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
         workspaceId: group.workspaceId,
       },
       counts: {
-        requestedUpdates: plan.counts.updates,
+        requestedTabs: requestedTabUpdates.length,
+        requestedChanges: requestedTabUpdates.reduce(
+          (count, update) => count + (update.url !== undefined ? 1 : 0) + (update.pinned !== undefined ? 1 : 0),
+          0
+        ),
       },
-      onSuccess: () => ({
+      onSuccess: (result) => ({
         counts: {
-          updated: plan.counts.updates,
+          updatedTabs: result.updatedTabs,
+          partialTabs: result.partialTabs,
+          failedTabs: result.failedTabs,
+          appliedChanges: result.appliedChanges,
+          failedChanges: result.failedChanges,
         },
-        noOp: plan.counts.updates === 0,
+        noOp: requestedTabUpdates.length === 0,
       }),
     },
     async () => {
-      for (const entry of desiredEntries) {
-        const tabId = assignedTabIdByEntryId.get(entry.id);
-        if (tabId === undefined) continue;
+      let updatedTabs = 0;
+      let partialTabs = 0;
+      let failedTabs = 0;
+      let appliedChanges = 0;
+      let failedChanges = 0;
 
-        const tab = tabById.get(tabId);
-        if (!tab) continue;
+      for (const update of requestedTabUpdates) {
+        const requestedChanges = (update.url !== undefined ? 1 : 0) + (update.pinned !== undefined ? 1 : 0);
+        if (requestedChanges === 0) continue;
 
-        const currentUrl = getTabNavigationUrl(tab);
-        if (currentUrl && currentUrl !== entry.url) {
-          await updateTabBestEffort(tabId, { url: entry.url });
+        const tabId = update.tabId;
+        let appliedTabChanges = 0;
+        if (update.url !== undefined && (await updateTabBestEffort(tabId, { url: update.url }))) {
+          appliedTabChanges += 1;
+        }
+        if (update.pinned !== undefined && (await updateTabBestEffort(tabId, { pinned: update.pinned }))) {
+          appliedTabChanges += 1;
         }
 
-        if (tab.pinned !== entry.pinned) {
-          await updateTabBestEffort(tabId, { pinned: entry.pinned });
-        }
+        appliedChanges += appliedTabChanges;
+        failedChanges += requestedChanges - appliedTabChanges;
+        if (appliedTabChanges === requestedChanges) updatedTabs += 1;
+        else if (appliedTabChanges === 0) failedTabs += 1;
+        else partialTabs += 1;
       }
+
+      return {
+        updatedTabs,
+        partialTabs,
+        failedTabs,
+        appliedChanges,
+        failedChanges,
+      };
     }
   );
 
@@ -291,22 +433,38 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
         workspaceId: group.workspaceId,
       },
       counts: {
-        requestedMoves: plan.counts.moves,
+        requestedMoveBatches: plan.counts.moves,
+        targetPinnedTabs: pinnedIds.length,
+        targetUnpinnedTabs: unpinnedIds.length,
       },
-      onSuccess: () => ({
+      onSuccess: (result) => ({
         counts: {
-          moved: plan.counts.moves,
-          pinned: pinnedIds.length,
-          unpinned: unpinnedIds.length,
+          movedTabs: result.movedTabs,
+          failedTabs: result.failedTabs,
+          fallbackRuns: result.fallbackRuns,
         },
         noOp: plan.counts.moves === 0,
       }),
     },
     async () => {
+      let movedTabs = 0;
+      let failedTabs = 0;
+      let fallbackRuns = 0;
+
       if (plan.counts.moves > 0) {
-        await moveTabsBestEffort(pinnedIds, pinnedNonSyncableCount);
-        await moveTabsBestEffort(unpinnedIds, pinnedNonSyncableCount + pinnedIds.length);
+        const pinnedMoveResult = await moveTabsBestEffort(pinnedIds, pinnedNonSyncableCount);
+        const unpinnedMoveResult = await moveTabsBestEffort(unpinnedIds, pinnedNonSyncableCount + pinnedIds.length);
+        movedTabs = pinnedMoveResult.appliedCount + unpinnedMoveResult.appliedCount;
+        failedTabs = pinnedMoveResult.failedCount + unpinnedMoveResult.failedCount;
+        fallbackRuns =
+          (pinnedMoveResult.usedFallback ? 1 : 0) + (unpinnedMoveResult.usedFallback ? 1 : 0);
       }
+
+      return {
+        movedTabs,
+        failedTabs,
+        fallbackRuns,
+      };
     }
   );
 
@@ -349,7 +507,7 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
   await recordExtensionDiagnostic({
     operation: "apply.sync-window",
     status: "success",
-    durationMs: Date.now() - startedAt,
+    durationMs: elapsedHighResMs(startedAt),
     ids: {
       windowId: browserWindowId,
       groupId,

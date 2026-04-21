@@ -431,37 +431,98 @@ This phase should prioritize **correctness and MV3 reliability first**, then the
 
 #### Phase 4C — High-leverage client + server performance (should-do)
 
-- Client-side write/reconcile performance
+- Step 1: Add targeted profiling around the current hot paths
+  - Measure a few representative flows first:
+    - small linked-window edit (1 tab changed)
+    - medium reorder/move (5–10 tabs changed)
+    - large workspace open/restore (50–200 tabs)
+  - Record timings/counts for:
+    - `syncTabGroupFromWindow()`
+    - Yjs update handling / materialization
+    - browser “apply” scheduling/execution
+    - Dexie query hotspots
+    - server persist/bootstrap paths
+  - Treat this as the baseline so Phase 4C stays driven by measured cost, not guesswork.
+
+- Step 2: Tighten client-side write/reconcile work
   - Keep `syncTabGroupFromWindow()` to one `wsDoc.transact()` per reconcile.
-  - Update only changed tab entries / order; avoid touching `updatedAt` unless a tab or group actually changed.
-  - Reduce reconcile cost so work scales with “changed tabs”, not “total tabs in window”.
-- Materializer performance
-  - Stop full-workspace rematerialization on every Yjs update.
-  - Preferred target: make `materializeWorkspaceOnce()` incremental.
-  - Acceptable intermediate step: coalesce more aggressively so a burst of updates yields at most one materialize pass per workspace “tick”.
-- Deduplicate apply triggers
-  - A single logical change should schedule at most one browser “apply” pass.
-  - Avoid duplicated triggers from overlapping channels such as runtime messaging and `BroadcastChannel` invalidation.
-- Browser tab apply performance
-  - Optimize reconcile/apply matching to avoid O(n²) URL scans in both directions; build URL → tab-list maps once where needed.
-  - Reduce full `tabs.query()` scans when narrower queries are sufficient.
-  - Batch browser tab operations where possible (moves/creates/removals) to reduce API churn during large applies.
+  - Diff window state vs synced state before writing:
+    - changed tabs
+    - changed ordering
+    - changed metadata only
+  - Update only changed tab entries / order.
+  - Avoid touching `updatedAt` unless a tab or group actually changed.
+  - Exit early on no-op reconciles.
+  - Acceptance target: reconcile cost should scale mostly with “changed tabs”, not “total tabs in window”.
+
+- Step 3: Stop over-rematerializing workspace state
+  - Identify which Yjs updates currently trigger full-workspace rematerialization.
+  - Add a coalescing layer so a burst of updates yields at most one materialize pass per workspace tick.
+  - Split materialization by entity scope where practical:
+    - workspace metadata
+    - group list/order
+    - tabs within one group
+    - history/search-derived data
+  - Preferred end state: make `materializeWorkspaceOnce()` incremental instead of full-workspace every time.
+  - Acceptable intermediate state: full rematerialization still exists, but is batched/coalesced enough that bursts do not thrash Dexie/UI.
+
+- Step 4: Deduplicate browser apply scheduling
+  - Trace every path that can schedule an “apply” pass:
+    - runtime messaging
+    - `BroadcastChannel`
+    - local materializer invalidation
+    - startup/reconnect hooks
+  - Introduce one per-workspace/per-group scheduler or token so the same logical change only queues one apply pass.
+  - Make repeated schedule requests collapse into the already-pending apply.
+  - Acceptance target: one logical state change results in at most one apply execution unless new state arrives mid-run.
+
+- Step 5: Optimize browser tab apply matching and execution
+  - Replace repeated O(n²) URL matching with prebuilt lookup maps where needed.
+  - Reduce broad `tabs.query()` usage:
+    - use narrower queries when window/group scope is already known
+    - avoid repeated full-browser scans inside one apply pass
+  - Batch operations where browser APIs allow it:
+    - moves
+    - creates
+    - removals/cleanup
   - Add “tab storm” protection for large restores/opens:
     - batch creates
     - optionally open in chunks / gradually
     - prefer discarded/lazy-open behavior where browser support is good enough
-- Dexie hot paths
-  - Replace hot-path full scans (`Table.filter`) and `.sortBy("position")` usage with proper indexes where profiling shows value.
-  - Likely indexes: `[workspaceId+position]`, `[groupId+position]`, and any compound indexes needed for common stats/list views.
+  - Acceptance target: large restores should avoid runaway API churn and remain responsive.
+
+- Step 6: Fix Dexie hot paths revealed by profiling
+  - Find hot-path `Table.filter` and `.sortBy("position")` calls in sync/materializer/UI flows.
+  - Replace only the expensive ones with indexed queries first.
+  - Likely indexes to add:
+    - `[workspaceId+position]`
+    - `[groupId+position]`
+    - compound indexes used by common stats/list views
+  - Re-check write costs after each index addition so index maintenance does not outweigh the gain.
   - Move history-retention pruning off the critical write path.
-- UI/query performance
-  - Avoid N+1 workspace/group stats queries; cache counts during materialization or compute via batched/indexed queries.
-  - Scope UI invalidations (workspace/entity) so unrelated hooks do not re-run on every change.
-- Server-side write efficiency
-  - Reduce write amplification as docs grow:
-    - prefer incremental updates + periodic checkpoints over rewriting full doc state every time
-    - compress large payloads where it helps materially
-  - Bootstrap efficiency: use Yjs state vectors / diff-based responses so clients that already have most state only receive what they are missing.
+
+- Step 7: Reduce UI/query churn
+  - Identify N+1 stats/count queries in workspace/group views.
+  - Cache or precompute counts during materialization where that reduces repeated reads.
+  - Otherwise switch to batched/indexed queries instead of per-entity fan-out.
+  - Scope invalidation more narrowly so unrelated hooks/components do not re-run on every change.
+  - Acceptance target: editing one group should not cause broad workspace-wide query churn unless the view truly depends on it.
+
+- Step 8: Improve server-side write/bootstrap efficiency
+  - Verify how often the server rewrites full doc state vs appending incremental updates.
+  - Shift toward incremental update persistence plus periodic checkpoints.
+  - Add payload compression only where measurements show a material win.
+  - Optimize bootstrap/catch-up to use Yjs state vectors / diff-based responses so clients receive only missing state.
+  - Acceptance target: reconnect/bootstrap cost should grow with missing state, not total workspace size.
+
+- Step 9: Lock in regression coverage for the wins
+  - Add stress scenarios that exercise:
+    - repeated small live edits
+    - reorder bursts
+    - large restore/open flows
+    - reconnect/bootstrap with partially up-to-date clients
+  - Keep the Phase 4B instrumentation available so Phase 4C changes can be compared before/after.
+  - Promote the most useful measurements into perf assertions or benchmark scripts where stable enough.
 
 #### Phase 4D — Scaling work (defer unless measurement says it matters)
 

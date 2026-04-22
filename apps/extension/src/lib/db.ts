@@ -29,6 +29,7 @@ import { broadcastDbInvalidated } from "./dbBroadcast";
 import { profileExtensionDiagnosticStep, recordExtensionDiagnostic } from "./diagnostics";
 import { diffWorkspaceListenerIds, mergeMaterializerCause, DEFAULT_UPDATE_CAUSE } from "./materializerPlan";
 import { getTabNavigationUrl } from "./browserTabs";
+import { applyReconcileOrderMutations, planReconcileOrderMutations } from "./reconcileOrder";
 import { planTabGroupReconcile } from "./reconcilePlan";
 import { syncWindowFromTabGroup } from "./windowAutoUpdate";
 
@@ -1982,11 +1983,11 @@ export async function createEmptyLinkedTabGroupInNewWindow(params: {
 
 export async function syncTabGroupFromWindow(browserWindowId: number, groupId: string): Promise<void> {
   const startedAt = highResNowMs();
+  awaitexport async function syncTabGroupFromWindow(browserWindowId: number, groupId: string): Promise<void> {
+  const startedAt = highResNowMs();
   await ensureYjsStorageReady();
   const resolved = await findWorkspaceForGroupId(groupId);
   const group = resolved.group;
-
-  const settings = await getAppSettings();
 
   const browserTabs = await browser.tabs.query({ windowId: browserWindowId });
   const syncedTabs = browserTabs
@@ -1998,14 +1999,6 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
 
   const { generateId, now } = await import("@tabber/shared");
   const timestamp = now();
-
-  const snapshotTabs = syncedTabs.map((t, position) => ({
-    url: getTabNavigationUrl(t)!,
-    title: t.title || "Untitled",
-    favicon: t.favIconUrl,
-    pinned: t.pinned || false,
-    position,
-  }));
 
   const wsDoc = resolved.wsDoc;
   const yGroups = getWorkspaceGroupsMap(wsDoc);
@@ -2040,7 +2033,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
 
   function areStringArraysEqual(a: string[], b: string[]): boolean {
     if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
+    for (let i = 0; i < a.length; i += 1) {
       if (a[i] !== b[i]) return false;
     }
     return true;
@@ -2069,13 +2062,41 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
     generateId,
   });
 
-  const orderChanged = !areStringArraysEqual(previousOrder, plan.nextOrder);
+  const orderChanged = previousOrder.length !== plan.nextOrder.length || previousOrder.some((id, index) => id !== plan.nextOrder[index]);
   const upserts = plan.plannedTabUpserts.filter((t) => t.needsUpsert);
+  const orderPlan = orderChanged ? planReconcileOrderMutations(previousOrder, plan.nextOrder) : null;
+  const hasDocChanges = orderChanged || upserts.length > 0 || plan.closedEntryIds.length > 0;
+  const hasMappingChanges = plan.mappingPuts.length > 0 || plan.removedEntryIds.length > 0;
 
-  if (orderChanged || upserts.length > 0 || plan.closedEntryIds.length > 0) {
+  if (!hasDocChanges && !hasMappingChanges) {
+    await recordExtensionDiagnostic({
+      operation: "reconcile.sync-window",
+      status: "success",
+      durationMs: elapsedHighResMs(startedAt),
+      cause: "sync-window",
+      ids: {
+        windowId: browserWindowId,
+        groupId,
+        workspaceId: group.workspaceId,
+      },
+      counts: {
+        ...plan.counts,
+        tabsScanned: syncedTabs.length,
+        removedMappings: 0,
+        orderMoved: 0,
+        orderInserted: 0,
+        orderDeleted: 0,
+        snapshotCreated: 0,
+        snapshotTabs: 0,
+      },
+      noOp: true,
+    });
+    return;
+  }
+
+  if (hasDocChanges) {
     const yjsWriteStartedAt = highResNowMs();
     wsDoc.transact(() => {
-      // Upsert any tabs whose syncable fields changed.
       for (const t of upserts) {
         yTabs.set(t.entryId, {
           id: t.entryId,
@@ -2089,19 +2110,15 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
         });
       }
 
-      // Update group updatedAt when anything changed.
       const currentGroup = yGroups.get(groupId);
       if (currentGroup) {
         yGroups.set(groupId, { ...currentGroup, updatedAt: timestamp });
       }
 
-      // Replace ordering only when needed.
-      if (orderChanged) {
-        if (order.length > 0) order.delete(0, order.length);
-        if (plan.nextOrder.length > 0) order.insert(0, plan.nextOrder);
+      if (orderPlan) {
+        applyReconcileOrderMutations(order, orderPlan);
       }
 
-      // Delete tabs that were closed in the window.
       for (const tabEntryId of plan.closedEntryIds) {
         yTabs.delete(tabEntryId);
       }
@@ -2121,66 +2138,83 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
         upserts: upserts.length,
         closedTabs: plan.closedEntryIds.length,
         orderChanged: orderChanged ? 1 : 0,
+        orderMoved: orderPlan?.counts.moved ?? 0,
+        orderInserted: orderPlan?.counts.inserted ?? 0,
+        orderDeleted: orderPlan?.counts.deleted ?? 0,
       },
     });
   }
 
-  // Local mapping cleanup.
-  const mappingWriteStartedAt = highResNowMs();
-  await db.transaction("rw", db.tabMappings, async () => {
-    if (plan.mappingPuts.length > 0) {
-      await db.tabMappings.bulkPut(plan.mappingPuts);
-    }
-    if (plan.removedEntryIds.length > 0) {
-      await db.tabMappings.bulkDelete(plan.removedEntryIds);
-    }
-  });
-  await recordExtensionDiagnostic({
-    operation: "dexie.transaction",
-    profileKey: "dexie.transaction.reconcile.tab-mappings",
-    status: "success",
-    durationMs: highResNowMs() - mappingWriteStartedAt,
-    cause: "sync-window",
-    ids: {
-      windowId: browserWindowId,
-      groupId,
-      workspaceId: group.workspaceId,
-    },
-    counts: {
-      puts: plan.mappingPuts.length,
-      deletes: plan.removedEntryIds.length,
-    },
-  });
-
-  // Periodic snapshot for restore points (best-effort; MV3 may sleep)
-  const latestSnapshot = await profileExtensionDiagnosticStep(
-    {
-      operation: "dexie.query",
-      profileKey: "dexie.query.reconcile.latest-snapshot",
+  if (hasMappingChanges) {
+    const mappingWriteStartedAt = highResNowMs();
+    await db.transaction("rw", db.tabMappings, async () => {
+      if (plan.mappingPuts.length > 0) {
+        await db.tabMappings.bulkPut(plan.mappingPuts);
+      }
+      if (plan.removedEntryIds.length > 0) {
+        await db.tabMappings.bulkDelete(plan.removedEntryIds);
+      }
+    });
+    await recordExtensionDiagnostic({
+      operation: "dexie.transaction",
+      profileKey: "dexie.transaction.reconcile.tab-mappings",
+      status: "success",
+      durationMs: highResNowMs() - mappingWriteStartedAt,
       cause: "sync-window",
       ids: {
         windowId: browserWindowId,
         groupId,
+        workspaceId: group.workspaceId,
       },
-      onSuccess: (snapshot) => ({
-        counts: {
-          rows: snapshot ? 1 : 0,
-        },
-      }),
-    },
-    () =>
-      db.tabGroupSnapshots
-        .where("[groupId+createdAt]")
-        .between([groupId, 0], [groupId, Number.MAX_SAFE_INTEGER])
-        .last()
-  );
+      counts: {
+        puts: plan.mappingPuts.length,
+        deletes: plan.removedEntryIds.length,
+      },
+    });
+  }
 
-  const shouldSnapshot =
-    settings.snapshotsEnabled &&
-    snapshotTabs.length > 0 &&
-    (!latestSnapshot || timestamp - latestSnapshot.createdAt >= settings.snapshotIntervalMs);
+  let shouldSnapshot = false;
+  let snapshotTabCount = 0;
+
+  if (hasDocChanges) {
+    const settings = await getAppSettings();
+    if (settings.snapshotsEnabled && syncedTabs.length > 0) {
+      const latestSnapshot = await profileExtensionDiagnosticStep(
+        {
+          operation: "dexie.query",
+          profileKey: "dexie.query.reconcile.latest-snapshot",
+          cause: "sync-window",
+          ids: {
+            windowId: browserWindowId,
+            groupId,
+          },
+          onSuccess: (snapshot) => ({
+            counts: {
+              rows: snapshot ? 1 : 0,
+            },
+          }),
+        },
+        () =>
+          db.tabGroupSnapshots
+            .where("[groupId+createdAt]")
+            .between([groupId, 0], [groupId, Number.MAX_SAFE_INTEGER])
+            .last()
+      );
+
+      shouldSnapshot = !latestSnapshot || timestamp - latestSnapshot.createdAt >= settings.snapshotIntervalMs;
+    }
+  }
 
   if (shouldSnapshot) {
+    const snapshotTabs = syncedTabs.map((t, position) => ({
+      url: getTabNavigationUrl(t)!,
+      title: t.title || "Untitled",
+      favicon: t.favIconUrl,
+      pinned: t.pinned || false,
+      position,
+    }));
+    snapshotTabCount = snapshotTabs.length;
+
     await profileExtensionDiagnosticStep(
       {
         operation: "dexie.write",
@@ -2222,13 +2256,15 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
       ...plan.counts,
       tabsScanned: syncedTabs.length,
       removedMappings: plan.removedEntryIds.length,
+      orderMoved: orderPlan?.counts.moved ?? 0,
+      orderInserted: orderPlan?.counts.inserted ?? 0,
+      orderDeleted: orderPlan?.counts.deleted ?? 0,
       snapshotCreated: shouldSnapshot ? 1 : 0,
-      snapshotTabs: snapshotTabs.length,
+      snapshotTabs: snapshotTabCount,
     },
-    noOp: !orderChanged && upserts.length === 0 && plan.closedEntryIds.length === 0 && plan.mappingPuts.length === 0,
+    noOp: false,
   });
 }
-
 // ============================================
 // Workspace History (local)
 // ============================================

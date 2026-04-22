@@ -51,9 +51,9 @@ import {
 } from "./reconcileUpserts";
 import { planTabGroupReconcile } from "./reconcilePlan";
 import {
-  getReplacementBrowserTabIdsByOriginalId,
   resetRecentTabReplacementStateForTests,
 } from "./tabReplacements";
+import { getReplacementBrowserTabIdsByOriginalIdBestEffort } from "./replacementLookup";
 export { recordRecentTabReplacement } from "./tabReplacements";
 import { syncWindowFromTabGroup } from "./windowAutoUpdate";
 
@@ -2079,7 +2079,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   const liveBrowserTabsById = await getLiveReconcileBrowserTabsById(
     browserWindowId
   );
-  const replacementBrowserTabIdsByOriginalId = await getReplacementBrowserTabIdsByOriginalId(
+  const replacementBrowserTabIdsByOriginalId = await getReplacementBrowserTabIdsByOriginalIdBestEffort(
     existingMappings
       .map((mapping) => mapping.browserTabId)
       .filter((browserTabId) => !liveBrowserTabsById.has(browserTabId))

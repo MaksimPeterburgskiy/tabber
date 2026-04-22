@@ -3,9 +3,11 @@
 // Types
 export * from "./types";
 
+// Diagnostics helpers
+export * from "./diagnosticProfiles";
+
 // Sync protocol
 export * from "./sync";
 
 // Utilities
 export * from "./utils";
-

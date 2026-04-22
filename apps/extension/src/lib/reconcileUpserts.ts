@@ -334,3 +334,43 @@ export function finalizeRevalidatedReconcilePlan(params: {
     },
   };
 }
+
+export function planRevalidatedMappingMutations(params: {
+  groupId: string;
+  existingMappings: readonly ReconcileExistingMapping[];
+  plannedTabUpserts: readonly PlannedTabUpsert[];
+}): Pick<ReconcilePlan, "mappingPuts" | "removedEntryIds"> {
+  const existingMappingByBrowserTabId = new Map<number, ReconcileExistingMapping>();
+  const desiredEntryIds = new Set<string>();
+  const mappingPuts: ReconcileExistingMapping[] = [];
+
+  for (const mapping of params.existingMappings) {
+    existingMappingByBrowserTabId.set(mapping.browserTabId, mapping);
+  }
+
+  for (const plannedUpsert of params.plannedTabUpserts) {
+    desiredEntryIds.add(plannedUpsert.entryId);
+
+    const existingMapping = existingMappingByBrowserTabId.get(plannedUpsert.browserTabId);
+    if (!existingMapping || existingMapping.tabEntryId !== plannedUpsert.entryId) {
+      mappingPuts.push({
+        tabEntryId: plannedUpsert.entryId,
+        browserTabId: plannedUpsert.browserTabId,
+        groupId: params.groupId,
+      });
+    }
+  }
+
+  const removedEntryIds = Array.from(
+    new Set(
+      params.existingMappings
+        .filter((mapping) => !desiredEntryIds.has(mapping.tabEntryId))
+        .map((mapping) => mapping.tabEntryId)
+    )
+  );
+
+  return {
+    mappingPuts,
+    removedEntryIds,
+  };
+}

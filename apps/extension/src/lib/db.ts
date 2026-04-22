@@ -46,6 +46,7 @@ import {
   finalizeRevalidatedReconcilePlan,
   type ReconcileBrowserTabPresence,
   getReconcileLiveBrowserTabSnapshot,
+  planRevalidatedMappingMutations,
   type ReconcileLiveBrowserTabSnapshot,
   revalidatePlannedTabUpserts,
 } from "./reconcileUpserts";
@@ -2117,10 +2118,13 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   // replacement placeholders that still lack a syncable URL.
   const liveSyncedTabCount = liveBrowserTabsById.size;
   const plannedAnchorOrder = plannedTabUpserts.map((entry) => entry.entryId);
-  const plannedEntriesById = new Map(plannedTabUpserts.map((entry) => [entry.entryId, entry] as const));
-  const hasMappingChanges = plan.mappingPuts.length > 0 || plan.removedEntryIds.length > 0;
   const upsertEntryIds = new Set<string>(upserts.map((entry) => entry.entryId));
   let rebasedOrderState: ReturnType<typeof rebaseReconcileOrderStateForTarget>;
+  let liveMappingPlan: Pick<typeof plan, "mappingPuts" | "removedEntryIds"> = {
+    mappingPuts: plan.mappingPuts,
+    removedEntryIds: plan.removedEntryIds,
+  };
+  let hasMappingChanges = false;
 
   let snapshotDue = false;
   let shouldSnapshot = false;
@@ -2135,6 +2139,16 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
     upsertEntryIds,
     hasEntry: (entryId) => yTabs.has(entryId),
   });
+  const refreshLiveMappingPlan = (): void => {
+    const retainedEntryIds = new Set(rebasedOrderState.nextOrder);
+    liveMappingPlan = planRevalidatedMappingMutations({
+      groupId,
+      existingMappings,
+      plannedTabUpserts: plannedTabUpserts.filter((entry) => retainedEntryIds.has(entry.entryId)),
+    });
+    hasMappingChanges = liveMappingPlan.mappingPuts.length > 0 || liveMappingPlan.removedEntryIds.length > 0;
+  };
+  refreshLiveMappingPlan();
   let orderPlan = planReconcileOrderMutationsForTarget(order, rebasedOrderState.nextOrder);
   let orderChanged = orderPlan.operations.length > 0;
   let hasDocChanges = orderChanged || upserts.length > 0 || rebasedOrderState.closedEntryIds.length > 0;
@@ -2187,6 +2201,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   const buildReconcileCounts = () => ({
     ...plan.counts,
     tabsChanged: upserts.length + (orderChanged ? 1 : 0),
+    mappingUpdates: liveMappingPlan.mappingPuts.length,
     deletions: rebasedOrderState.closedEntryIds.length,
   });
 
@@ -2252,6 +2267,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
       orderPlan = liveOrderResult.orderPlan;
       orderChanged = liveOrderResult.orderChanged;
       hasDocChanges = orderChanged || upserts.length > 0 || rebasedOrderState.closedEntryIds.length > 0;
+      refreshLiveMappingPlan();
       shouldSnapshot = shouldPersistPeriodicSnapshotForSyncWindow({
         snapshotDue,
         hasDocChanges,
@@ -2335,11 +2351,11 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   if (hasMappingChanges) {
     const mappingWriteStartedAt = highResNowMs();
     await db.transaction("rw", db.tabMappings, async () => {
-      if (plan.mappingPuts.length > 0) {
-        await db.tabMappings.bulkPut(plan.mappingPuts);
+      if (liveMappingPlan.mappingPuts.length > 0) {
+        await db.tabMappings.bulkPut(liveMappingPlan.mappingPuts);
       }
-      if (plan.removedEntryIds.length > 0) {
-        await db.tabMappings.bulkDelete(plan.removedEntryIds);
+      if (liveMappingPlan.removedEntryIds.length > 0) {
+        await db.tabMappings.bulkDelete(liveMappingPlan.removedEntryIds);
       }
     });
     await recordExtensionDiagnostic({
@@ -2354,8 +2370,8 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
         workspaceId: group.workspaceId,
       },
       counts: {
-        puts: plan.mappingPuts.length,
-        deletes: plan.removedEntryIds.length,
+        puts: liveMappingPlan.mappingPuts.length,
+        deletes: liveMappingPlan.removedEntryIds.length,
       },
     });
   }
@@ -2415,7 +2431,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
     counts: {
       ...buildReconcileCounts(),
       tabsScanned: syncedTabs.length,
-      removedMappings: plan.removedEntryIds.length,
+      removedMappings: liveMappingPlan.removedEntryIds.length,
       orderMoved: orderPlan?.counts.moved ?? 0,
       orderInserted: orderPlan?.counts.inserted ?? 0,
       orderDeleted: orderPlan?.counts.deleted ?? 0,

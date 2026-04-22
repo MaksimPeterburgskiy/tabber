@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
+import * as Y from "yjs";
+import { rebaseReconcileOrderStateForTarget } from "../../apps/extension/src/lib/reconcileOrder";
 import { planTabGroupReconcile } from "../../apps/extension/src/lib/reconcilePlan";
 import {
   finalizeRevalidatedReconcilePlan,
   getReconcileLiveBrowserTabSnapshot,
+  planRevalidatedMappingMutations,
   revalidatePlannedTabUpserts,
 } from "../../apps/extension/src/lib/reconcileUpserts";
 
@@ -1257,5 +1260,98 @@ describe("finalizeRevalidatedReconcilePlan", () => {
     expect(plan.closedEntryIds).toEqual([]);
     expect(plan.mappingPuts).toEqual([]);
     expect(plan.removedEntryIds).toEqual([]);
+  });
+});
+
+describe("planRevalidatedMappingMutations", () => {
+  it("rebuilds mapping deletes from the entries that survive the live Yjs rebase", () => {
+    const doc = new Y.Doc();
+    const order = doc.getArray<string>("order");
+    order.insert(0, ["entry-kept", "entry-stale"]);
+
+    const rebased = rebaseReconcileOrderStateForTarget({
+      target: order,
+      plannedNextOrder: ["entry-kept", "entry-stale"],
+      plannedClosedEntryIds: [],
+      upsertEntryIds: new Set(["entry-kept"]),
+      hasEntry: (entryId) => entryId === "entry-kept",
+    });
+    const retainedEntryIds = new Set(rebased.nextOrder);
+
+    const mappingPlan = planRevalidatedMappingMutations({
+      groupId: "group-1",
+      existingMappings: [
+        { tabEntryId: "entry-kept", browserTabId: 11, groupId: "group-1" },
+        { tabEntryId: "entry-stale", browserTabId: 22, groupId: "group-1" },
+      ],
+      plannedTabUpserts: [
+        {
+          browserTabId: 11,
+          entryId: "entry-kept",
+          url: "https://example.com/kept",
+          title: "Kept",
+          pinned: false,
+          createdAt: 1,
+          needsUpsert: true,
+        },
+        {
+          browserTabId: 22,
+          entryId: "entry-stale",
+          url: "https://example.com/stale",
+          title: "Stale",
+          pinned: false,
+          createdAt: 1,
+          needsUpsert: false,
+        },
+      ].filter((entry) => retainedEntryIds.has(entry.entryId)),
+    });
+
+    expect(rebased).toEqual({
+      nextOrder: ["entry-kept"],
+      closedEntryIds: [],
+    });
+    expect(mappingPlan).toEqual({
+      mappingPuts: [],
+      removedEntryIds: ["entry-stale"],
+    });
+  });
+
+  it("drops stale mapping puts for entries the live Yjs rebase excludes", () => {
+    const doc = new Y.Doc();
+    const order = doc.getArray<string>("order");
+    order.insert(0, ["entry-old"]);
+
+    const rebased = rebaseReconcileOrderStateForTarget({
+      target: order,
+      plannedNextOrder: ["entry-new"],
+      plannedClosedEntryIds: ["entry-old"],
+      upsertEntryIds: new Set(),
+      hasEntry: () => false,
+    });
+    const retainedEntryIds = new Set(rebased.nextOrder);
+    const mappingPlan = planRevalidatedMappingMutations({
+      groupId: "group-1",
+      existingMappings: [{ tabEntryId: "entry-old", browserTabId: 44, groupId: "group-1" }],
+      plannedTabUpserts: [
+        {
+          browserTabId: 55,
+          entryId: "entry-new",
+          url: "https://example.com/new",
+          title: "New",
+          pinned: false,
+          createdAt: 1,
+          needsUpsert: false,
+        },
+      ].filter((entry) => retainedEntryIds.has(entry.entryId)),
+    });
+
+    expect(rebased).toEqual({
+      nextOrder: [],
+      closedEntryIds: [],
+    });
+    expect(mappingPlan).toEqual({
+      mappingPuts: [],
+      removedEntryIds: ["entry-old"],
+    });
   });
 });

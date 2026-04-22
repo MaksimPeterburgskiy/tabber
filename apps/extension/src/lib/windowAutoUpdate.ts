@@ -215,6 +215,7 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     })
     .map((tab) => ({
       browserTabId: tab.id!,
+      index: tab.index ?? Number.MAX_SAFE_INTEGER,
       url: undefined,
       pinned: tab.pinned ?? false,
     }));
@@ -229,6 +230,7 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     existingMappings,
     initialSyncableTabs: initialSyncableTabs.map((tab) => ({
       browserTabId: tab.id!,
+      index: tab.index ?? Number.MAX_SAFE_INTEGER,
       url: getTabNavigationUrl(tab),
       pinned: tab.pinned ?? false,
     })),

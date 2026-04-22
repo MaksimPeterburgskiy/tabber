@@ -753,4 +753,148 @@ describe("windowAutoUpdate diagnostics", () => {
       { tabEntryId: "entry-1", browserTabId: 55, groupId: "group-1" },
     ]);
   });
+
+  it("moves a retained blank replacement tab into the desired order", async () => {
+    const desiredEntries = [
+      {
+        id: "entry-replacement",
+        url: "https://replacement.test",
+        pinned: false,
+      },
+      {
+        id: "entry-existing",
+        url: "https://existing.test",
+        pinned: false,
+      },
+    ];
+    const existingMappings = [
+      {
+        tabEntryId: "entry-replacement",
+        browserTabId: 55,
+        groupId: "group-1",
+      },
+      {
+        tabEntryId: "entry-existing",
+        browserTabId: 77,
+        groupId: "group-1",
+      },
+    ];
+
+    const db = {
+      tabMappings: {
+        where: vi.fn(() => ({
+          equals: vi.fn(() => ({
+            toArray: vi.fn(async () => existingMappings),
+          })),
+        })),
+        bulkPut: vi.fn(async () => undefined),
+        bulkDelete: vi.fn(async () => undefined),
+      },
+      transaction: vi.fn(async (_mode: string, _table: unknown, run: () => Promise<void>) => run()),
+    };
+
+    vi.doMock("../../apps/extension/src/lib/browserTabs", () => ({
+      getTabNavigationUrl: (tab: { url?: string; pendingUrl?: string }) => tab.pendingUrl ?? tab.url,
+    }));
+    vi.doMock("../../apps/extension/src/lib/db", () => ({
+      db,
+      getTabEntriesForGroup: vi.fn(async () => desiredEntries),
+      getTabGroup: vi.fn(async () => ({
+        id: "group-1",
+        workspaceId: "workspace-1",
+      })),
+    }));
+    vi.doMock("../../apps/extension/src/lib/diagnostics", () => ({
+      profileExtensionDiagnosticStep: async (
+        _event: Record<string, unknown>,
+        run: () => Promise<unknown>
+      ) => run(),
+      recordExtensionDiagnostic: vi.fn(async () => undefined),
+    }));
+
+    const moveMock = vi.fn(async () => undefined);
+    const testGlobal = globalThis as typeof globalThis & {
+      browser: {
+        runtime: {
+          getURL: ReturnType<typeof vi.fn>;
+        };
+        tabs: {
+          create: ReturnType<typeof vi.fn>;
+          move: ReturnType<typeof moveMock>;
+          query: ReturnType<typeof vi.fn>;
+          remove: ReturnType<typeof vi.fn>;
+          update: ReturnType<typeof vi.fn>;
+        };
+      };
+    };
+
+    testGlobal.browser = {
+      runtime: {
+        getURL: vi.fn((path = "") => `chrome-extension://tabber/${path}`),
+      },
+      tabs: {
+        create: vi.fn(async () => {
+          throw new Error("Unexpected create");
+        }),
+        move: moveMock,
+        query: vi
+          .fn()
+          .mockResolvedValueOnce([
+            {
+              id: 77,
+              index: 0,
+              url: "https://existing.test",
+              pinned: false,
+            },
+            {
+              id: 55,
+              index: 1,
+              url: "",
+              pinned: false,
+            },
+          ])
+          .mockResolvedValueOnce([
+            {
+              id: 77,
+              index: 0,
+              url: "https://existing.test",
+              pinned: false,
+            },
+            {
+              id: 55,
+              index: 1,
+              url: "",
+              pinned: false,
+            },
+          ])
+          .mockResolvedValueOnce([
+            {
+              id: 77,
+              index: 0,
+              url: "https://existing.test",
+              pinned: false,
+            },
+            {
+              id: 55,
+              index: 1,
+              url: "",
+              pinned: false,
+            },
+          ]),
+        remove: vi.fn(async () => undefined),
+        update: vi.fn(async (tabId: number) => ({
+          id: tabId,
+        })),
+      },
+    };
+
+    const { syncWindowFromTabGroup } = await import("../../apps/extension/src/lib/windowAutoUpdate");
+
+    await syncWindowFromTabGroup(10, "group-1");
+
+    expect(testGlobal.browser.tabs.update).toHaveBeenCalledWith(55, {
+      url: "https://replacement.test",
+    });
+    expect(moveMock).toHaveBeenCalledWith([55, 77], { index: 0 });
+  });
 });

@@ -51,7 +51,7 @@ import {
   setWindowReconcileSuppression,
   type WindowReconcileSuppressionState,
 } from "@/lib/reconcileSuppression";
-import { handleTabReplaced } from "@/lib/tabReplacementHandler";
+import { registerTabReplacementListener } from "@/lib/tabReplacementListener";
 
 const DASHBOARD_PATH = "/dashboard.html";
 const RECONCILE_DEBOUNCE_MS = 150;
@@ -1792,10 +1792,9 @@ export default defineBackground(() => {
     scheduleReconcile(tab.windowId, "tab-created");
   });
 
-  browser.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
-    void handleTabReplaced(addedTabId, removedTabId, {
-      scheduleReconcile,
-    });
+  registerTabReplacementListener({
+    onReplaced: browser.tabs.onReplaced,
+    scheduleReconcile,
   });
 
   // Trigger reconcile when a tab is reordered.

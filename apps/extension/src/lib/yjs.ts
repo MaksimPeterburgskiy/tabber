@@ -3,6 +3,8 @@ import { IndexeddbPersistence } from "y-indexeddb";
 import { WebsocketProvider } from "y-websocket";
 import {
   TABBER_YJS_ROOT_DOC_NAME,
+  elapsedHighResMs,
+  highResNowMs,
   tabberWorkspaceDocName,
 } from "@tabber/shared";
 import { recordExtensionDiagnostic } from "./diagnostics";
@@ -170,7 +172,7 @@ async function bootstrapHandleFromServer(
 
   handle.bootstrapPromise = (async () => {
     markSyncActivity();
-    const startedAt = Date.now();
+    const startedAt = highResNowMs();
     const bootstrapUrl = new URL(tabberBootstrapUrlFromWsSyncBaseUrl(config.serverUrl));
     bootstrapUrl.searchParams.set("docName", handle.docName);
 
@@ -203,7 +205,7 @@ async function bootstrapHandleFromServer(
         await recordExtensionDiagnostic({
           operation: "sync.bootstrap",
           status: "success",
-          durationMs: Date.now() - startedAt,
+          durationMs: elapsedHighResMs(startedAt),
           ids: {
             docName: handle.docName,
           },
@@ -220,7 +222,7 @@ async function bootstrapHandleFromServer(
         await recordExtensionDiagnostic({
           operation: "sync.bootstrap",
           status: "success",
-          durationMs: Date.now() - startedAt,
+          durationMs: elapsedHighResMs(startedAt),
           ids: {
             docName: handle.docName,
           },
@@ -237,7 +239,7 @@ async function bootstrapHandleFromServer(
       await recordExtensionDiagnostic({
         operation: "sync.bootstrap",
         status: "success",
-        durationMs: Date.now() - startedAt,
+        durationMs: elapsedHighResMs(startedAt),
         ids: {
           docName: handle.docName,
         },
@@ -248,21 +250,23 @@ async function bootstrapHandleFromServer(
       });
       return true;
     } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new Error(`Bootstrap timed out after ${BOOTSTRAP_TIMEOUT_MS}ms for ${handle.docName}`);
-      }
+      const normalizedError =
+        error instanceof Error && error.name === "AbortError"
+          ? new Error(`Bootstrap timed out after ${BOOTSTRAP_TIMEOUT_MS}ms for ${handle.docName}`)
+          : error;
+
       await recordExtensionDiagnostic({
         operation: "sync.bootstrap",
         status: "error",
-        durationMs: Date.now() - startedAt,
+        durationMs: elapsedHighResMs(startedAt),
         ids: {
           docName: handle.docName,
         },
         detail: {
-          message: error instanceof Error ? error.message : String(error),
+          message: normalizedError instanceof Error ? normalizedError.message : String(normalizedError),
         },
       });
-      throw error;
+      throw normalizedError;
     } finally {
       clearTimeout(timeoutId);
       markSyncActivity();
@@ -567,4 +571,24 @@ export async function resetTabberYjsForTests(): Promise<void> {
 
   rootHandle = null;
   workspaceHandles.clear();
+}
+
+export async function bootstrapHandleFromServerForTests(params: {
+  docName: string;
+  config: TabberSyncConfig;
+  doc?: Y.Doc;
+}): Promise<boolean> {
+  const handle: InternalHandle = {
+    docName: params.docName,
+    doc: params.doc ?? new Y.Doc(),
+    persistence: null as unknown as IndexeddbPersistence,
+    wsProvider: null,
+    wsServerUrl: null,
+    ready: Promise.resolve(),
+    syncStatePromise: null,
+    bootstrapPromise: null,
+    appliedSyncStateKey: null,
+  };
+
+  return bootstrapHandleFromServer(handle, params.config);
 }

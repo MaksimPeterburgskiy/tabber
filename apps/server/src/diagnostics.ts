@@ -1,3 +1,4 @@
+import { addDiagnosticEventToProfiles, elapsedHighResMs, highResNowMs } from "@tabber/shared";
 import type { TabberDiagnosticsEventFields, TabberDiagnosticsSnapshot } from "@tabber/shared";
 
 const TEST_HOOKS_ENABLED = process.env.TABBER_ENABLE_TEST_HOOKS === "1";
@@ -10,6 +11,7 @@ const state: TabberDiagnosticsSnapshot = {
   droppedEvents: 0,
   counters: {},
   events: [],
+  profiles: {},
 };
 
 function bumpCounter(key: string): void {
@@ -40,6 +42,7 @@ export function recordServerDiagnostic(
   state.events.push(nextEvent);
   state.updatedAt = Date.now();
   state.runId = nextEvent.runId;
+  state.profiles = addDiagnosticEventToProfiles(state.profiles, nextEvent);
 
   bumpCounter(`${nextEvent.operation}:${nextEvent.status}`);
   if (nextEvent.noOp) {
@@ -55,5 +58,57 @@ export function getServerDiagnosticsSnapshot(): TabberDiagnosticsSnapshot {
     droppedEvents: state.droppedEvents,
     counters: { ...state.counters },
     events: state.events.slice(),
+    profiles: { ...state.profiles },
   };
+}
+
+function mergeDetail(
+  base: Record<string, string | number | boolean | null> | undefined,
+  extra: Record<string, string | number | boolean | null> | undefined
+): Record<string, string | number | boolean | null> | undefined {
+  if (!base && !extra) return undefined;
+  return {
+    ...(base ?? {}),
+    ...(extra ?? {}),
+  };
+}
+
+export async function profileServerDiagnosticStep<T>(
+  event: Omit<TabberDiagnosticsEventFields, "component" | "runId" | "timestamp" | "status" | "durationMs"> & {
+    onSuccess?: (
+      result: T
+    ) => Partial<Omit<TabberDiagnosticsEventFields, "component" | "runId" | "timestamp" | "status" | "durationMs">>;
+    onError?: (
+      error: unknown
+    ) => Partial<Omit<TabberDiagnosticsEventFields, "component" | "runId" | "timestamp" | "status" | "durationMs">>;
+  },
+  run: () => Promise<T> | T
+): Promise<T> {
+  const { onSuccess, onError, ...baseEvent } = event;
+  const startedAt = highResNowMs();
+
+  try {
+    const result = await run();
+    const successFields = onSuccess?.(result);
+    recordServerDiagnostic({
+      ...baseEvent,
+      ...successFields,
+      detail: mergeDetail(baseEvent.detail, successFields?.detail),
+      status: "success",
+      durationMs: elapsedHighResMs(startedAt),
+    });
+    return result;
+  } catch (error) {
+    const errorFields = onError?.(error);
+    recordServerDiagnostic({
+      ...baseEvent,
+      ...errorFields,
+      detail: mergeDetail(errorFields?.detail, {
+        message: error instanceof Error ? error.message : String(error),
+      }),
+      status: "error",
+      durationMs: elapsedHighResMs(startedAt),
+    });
+    throw error;
+  }
 }

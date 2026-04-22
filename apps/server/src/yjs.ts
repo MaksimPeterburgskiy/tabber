@@ -6,7 +6,8 @@ import * as decoding from "lib0/decoding";
 import path from "node:path";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
-import { recordServerDiagnostic } from "./diagnostics";
+import { elapsedHighResMs, highResNowMs } from "@tabber/shared";
+import { profileServerDiagnosticStep, recordServerDiagnostic } from "./diagnostics";
 import { shouldFinalizeDocAfterDisconnect } from "./bootstrap";
 
 const messageSync = 0;
@@ -37,6 +38,28 @@ function readPersistedStateSync(docName: string): Uint8Array | null {
   }
 }
 
+function encodeDocState(doc: WSSharedDoc, cause: string): Uint8Array {
+  const startedAt = highResNowMs();
+  const state = Y.encodeStateAsUpdate(doc);
+  recordServerDiagnostic({
+    operation: "persist.encode",
+    profileKey: `persist.encode.${cause}`,
+    status: "success",
+    durationMs: elapsedHighResMs(startedAt),
+    cause,
+    ids: {
+      docName: doc.name,
+    },
+    bytes: {
+      payload: state.length,
+    },
+    counts: {
+      connections: doc.conns.size,
+    },
+  });
+  return state;
+}
+
 async function writePersistedState(docName: string, state: Uint8Array): Promise<void> {
   await fs.mkdir(YJS_DIR, { recursive: true });
   const target = docPath(docName);
@@ -54,12 +77,12 @@ function enqueuePersistWrite(docName: string, state: Uint8Array): Promise<void> 
   const next = previous
     .catch(() => undefined)
     .then(async () => {
-      const startedAt = Date.now();
+      const startedAt = highResNowMs();
       await writePersistedState(docName, state);
       recordServerDiagnostic({
         operation: "persist.flush",
         status: "success",
-        durationMs: Date.now() - startedAt,
+        durationMs: elapsedHighResMs(startedAt),
         ids: {
           docName,
         },
@@ -85,7 +108,7 @@ async function flushPersistNow(doc: WSSharedDoc): Promise<void> {
     persistTimers.delete(doc.name);
   }
 
-  await enqueuePersistWrite(doc.name, Y.encodeStateAsUpdate(doc));
+  await enqueuePersistWrite(doc.name, encodeDocState(doc, "flush-now"));
 }
 
 function schedulePersist(doc: WSSharedDoc): void {
@@ -104,7 +127,7 @@ function schedulePersist(doc: WSSharedDoc): void {
 
   const timer = setTimeout(() => {
     persistTimers.delete(doc.name);
-    void enqueuePersistWrite(doc.name, Y.encodeStateAsUpdate(doc)).catch((err) => {
+    void enqueuePersistWrite(doc.name, encodeDocState(doc, "debounced")).catch((err) => {
       console.error("[Tabber] Failed to persist Yjs doc:", doc.name, err);
       recordServerDiagnostic({
         operation: "persist.flush",
@@ -232,17 +255,20 @@ function finalizeDocIfIdle(doc: WSSharedDoc): void {
 
   recordServerDiagnostic({
     operation: "persist.finalize-on-disconnect",
+    profileKey: "persist.finalize-on-disconnect.start",
     status: "start",
     ids: {
       docName: doc.name,
     },
   });
 
+  const startedAt = highResNowMs();
   const finalizePromise = flushPersistNow(doc)
     .then(() => {
       recordServerDiagnostic({
         operation: "persist.finalize-on-disconnect",
         status: "success",
+        durationMs: elapsedHighResMs(startedAt),
         ids: {
           docName: doc.name,
         },
@@ -259,6 +285,7 @@ function finalizeDocIfIdle(doc: WSSharedDoc): void {
       recordServerDiagnostic({
         operation: "persist.finalize-on-disconnect",
         status: "error",
+        durationMs: elapsedHighResMs(startedAt),
         ids: {
           docName: doc.name,
         },
@@ -407,21 +434,63 @@ export async function setupWSConnection(conn: any, docName: string, gc = true): 
 }
 
 export async function getPersistedYjsUpdate(docName: string): Promise<Uint8Array | null> {
-  try {
-    const buf = await fs.readFile(docPath(docName));
-    return new Uint8Array(buf);
-  } catch (err) {
-    if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
-      return null;
+  return profileServerDiagnosticStep(
+    {
+      operation: "bootstrap.load",
+      profileKey: "bootstrap.load.persisted-file",
+      cause: "persisted",
+      ids: {
+        docName,
+      },
+      onSuccess: (update) => ({
+        counts: {
+          empty: update ? 0 : 1,
+        },
+        bytes: {
+          payload: update?.length ?? 0,
+        },
+        noOp: update === null,
+      }),
+      onError: () => ({
+        cause: "persisted",
+      }),
+    },
+    async () => {
+      try {
+        const buf = await fs.readFile(docPath(docName));
+        return new Uint8Array(buf);
+      } catch (err) {
+        if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
+          return null;
+        }
+        throw err;
+      }
     }
-    throw err;
-  }
+  );
 }
 
 export async function getLatestYjsUpdate(docName: string): Promise<Uint8Array | null> {
   const active = docs.get(docName);
   if (active) {
-    return Y.encodeStateAsUpdate(active);
+    return profileServerDiagnosticStep(
+      {
+        operation: "bootstrap.load",
+        profileKey: "bootstrap.load.active-doc",
+        cause: "active",
+        ids: {
+          docName,
+        },
+        onSuccess: (update) => ({
+          bytes: {
+            payload: update.length,
+          },
+          counts: {
+            connections: active.conns.size,
+          },
+        }),
+      },
+      () => encodeDocState(active, "bootstrap-active")
+    );
   }
 
   await waitForDocFinalization(docName);

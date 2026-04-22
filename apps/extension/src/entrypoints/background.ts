@@ -17,7 +17,6 @@ import {
     getWindowMappingByBrowserId,
     linkWindowToTabGroup,
     recordWorkspaceVisitForGroup,
-    recordRecentTabReplacement,
     resetExtensionLocalStateForTests,
     seedWorkspaceFixtureForTests,
     setYjsMaterializerActive,
@@ -52,6 +51,7 @@ import {
   setWindowReconcileSuppression,
   type WindowReconcileSuppressionState,
 } from "@/lib/reconcileSuppression";
+import { handleTabReplaced } from "@/lib/tabReplacementHandler";
 
 const DASHBOARD_PATH = "/dashboard.html";
 const RECONCILE_DEBOUNCE_MS = 150;
@@ -1792,17 +1792,10 @@ export default defineBackground(() => {
     scheduleReconcile(tab.windowId, "tab-created");
   });
 
-  browser.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
-    recordRecentTabReplacement(addedTabId, removedTabId);
-
-    try {
-      const tab = await browser.tabs.get(addedTabId);
-      if (tab.windowId !== undefined) {
-        scheduleReconcile(tab.windowId, "tab-replaced");
-      }
-    } catch (err) {
-      console.warn("[Tabber] Failed to handle tab replacement:", err);
-    }
+  browser.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+    void handleTabReplaced(addedTabId, removedTabId, {
+      scheduleReconcile,
+    });
   });
 
   // Trigger reconcile when a tab is reordered.

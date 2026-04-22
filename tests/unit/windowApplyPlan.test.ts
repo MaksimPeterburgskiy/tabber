@@ -61,6 +61,22 @@ describe("planWindowApply", () => {
     expect(plan.mappingPuts).toEqual([{ tabEntryId: "entry-a", browserTabId: 42, groupId: "group-1" }]);
   });
 
+  it("reuses a mapped blank replacement tab and schedules a navigation to the desired url", () => {
+    const plan = planWindowApply({
+      groupId: "group-1",
+      desiredEntries: [{ id: "entry-a", url: "https://example.com/a", pinned: false }],
+      existingMappings: [{ tabEntryId: "entry-a", browserTabId: 55, groupId: "group-1" }],
+      initialSyncableTabs: [],
+      retainedMappedTabsWithoutUrl: [{ browserTabId: 55, url: undefined, pinned: false }],
+    });
+
+    expect(Array.from(plan.assignedTabIdByEntryId.entries())).toEqual([["entry-a", 55]]);
+    expect(plan.createEntries).toEqual([]);
+    expect(plan.toRemoveTabIds).toEqual([]);
+    expect(plan.updates).toEqual([{ tabId: 55, url: "https://example.com/a" }]);
+    expect(plan.noOp).toBe(false);
+  });
+
   it("counts separate pinned and unpinned move batches when apply work is needed", () => {
     const plan = planWindowApply({
       groupId: "group-1",

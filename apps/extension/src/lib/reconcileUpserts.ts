@@ -20,6 +20,16 @@ export interface ReconcileLiveBrowserTabSnapshot {
 export interface ReconcileBrowserTabPresence {
   browserTabId: number;
   windowId: number;
+  index: number;
+  url?: string;
+  title: string;
+  favicon?: string;
+  pinned: boolean;
+  hasSyncableUrl: boolean;
+}
+
+function hasNavigationUrl(url: string | undefined): url is string {
+  return typeof url === "string" && url.length > 0;
 }
 
 export function getReconcileLiveBrowserTabSnapshot(
@@ -60,6 +70,30 @@ export function revalidatePlannedTabUpserts(params: {
     plannedUpsert: PlannedTabUpsert;
   }
 
+  const getReplacementLiveTabSnapshot = (
+    replacementTabId: number
+  ): ReconcileLiveBrowserTabSnapshot | undefined => {
+    const replacementTab = params.replacementBrowserTabsById?.get(replacementTabId);
+    if (
+      !replacementTab ||
+      replacementTab.windowId !== params.expectedWindowId ||
+      !replacementTab.hasSyncableUrl ||
+      !hasNavigationUrl(replacementTab.url)
+    ) {
+      return undefined;
+    }
+
+    return {
+      browserTabId: replacementTab.browserTabId,
+      windowId: replacementTab.windowId,
+      index: replacementTab.index,
+      url: replacementTab.url,
+      title: replacementTab.title,
+      favicon: replacementTab.favicon,
+      pinned: replacementTab.pinned,
+    };
+  };
+
   const previousOrderIndexByEntryId = new Map(params.previousOrder.map((entryId, index) => [entryId, index] as const));
   const preferredEntryIdsByBrowserTabId = new Map<number, string>();
   const consumedLiveBrowserTabIds = new Set<number>();
@@ -73,7 +107,8 @@ export function revalidatePlannedTabUpserts(params: {
       continue;
     }
 
-    const replacementLiveTab = params.liveBrowserTabsById.get(replacementTabId);
+    const replacementLiveTab =
+      params.liveBrowserTabsById.get(replacementTabId) ?? getReplacementLiveTabSnapshot(replacementTabId);
     if (replacementLiveTab?.windowId === params.expectedWindowId) {
       preferredEntryIdsByBrowserTabId.set(replacementTabId, mapping.tabEntryId);
       continue;
@@ -82,6 +117,7 @@ export function revalidatePlannedTabUpserts(params: {
     const replacementTab = params.replacementBrowserTabsById?.get(replacementTabId);
     if (
       replacementTab?.windowId === params.expectedWindowId &&
+      !hasNavigationUrl(replacementTab.url) &&
       !retainedReplacementBrowserTabIds.has(replacementTabId)
     ) {
       const existingEntry = params.previousEntriesById.get(mapping.tabEntryId);
@@ -109,8 +145,11 @@ export function revalidatePlannedTabUpserts(params: {
 
   const liveBrowserTabs = params.plannedTabUpserts.flatMap((plannedUpsert, originalIndex) => {
     const replacementTabId = params.replacementBrowserTabIdsByOriginalId?.get(plannedUpsert.browserTabId);
-    const liveTab = params.liveBrowserTabsById.get(plannedUpsert.browserTabId)
-      ?? (replacementTabId === undefined ? undefined : params.liveBrowserTabsById.get(replacementTabId));
+    const liveTab =
+      params.liveBrowserTabsById.get(plannedUpsert.browserTabId) ??
+      (replacementTabId === undefined
+        ? undefined
+        : params.liveBrowserTabsById.get(replacementTabId) ?? getReplacementLiveTabSnapshot(replacementTabId));
     if (!liveTab || liveTab.windowId !== params.expectedWindowId) {
       return [];
     }

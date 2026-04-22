@@ -50,6 +50,11 @@ import {
   revalidatePlannedTabUpserts,
 } from "./reconcileUpserts";
 import { planTabGroupReconcile } from "./reconcilePlan";
+import {
+  getReplacementBrowserTabIdsByOriginalId,
+  resetRecentTabReplacementStateForTests,
+} from "./tabReplacements";
+export { recordRecentTabReplacement } from "./tabReplacements";
 import { syncWindowFromTabGroup } from "./windowAutoUpdate";
 
 type DbMaterializedMessage = {
@@ -86,52 +91,6 @@ type ReconcileSuppressionControl = {
 };
 
 const RELINK_RECONCILE_SUPPRESSION_TAIL_MS = 300;
-const RECENT_TAB_REPLACEMENT_TTL_MS = 60_000;
-
-interface RecentTabReplacement {
-  addedTabId: number;
-  recordedAt: number;
-}
-
-const recentTabReplacementByRemovedTabId = new Map<number, RecentTabReplacement>();
-
-function pruneRecentTabReplacements(now = Date.now()): void {
-  for (const [removedTabId, replacement] of recentTabReplacementByRemovedTabId) {
-    if (now - replacement.recordedAt > RECENT_TAB_REPLACEMENT_TTL_MS) {
-      recentTabReplacementByRemovedTabId.delete(removedTabId);
-    }
-  }
-}
-
-function getReplacementBrowserTabIdsByOriginalId(browserTabIds: readonly number[]): Map<number, number> {
-  pruneRecentTabReplacements();
-
-  const replacements = new Map<number, number>();
-  for (const browserTabId of new Set(browserTabIds)) {
-    let currentTabId = browserTabId;
-    const seenTabIds = new Set<number>([browserTabId]);
-
-    while (true) {
-      const replacement = recentTabReplacementByRemovedTabId.get(currentTabId);
-      if (!replacement) break;
-      if (seenTabIds.has(replacement.addedTabId)) break;
-
-      replacements.set(browserTabId, replacement.addedTabId);
-      seenTabIds.add(replacement.addedTabId);
-      currentTabId = replacement.addedTabId;
-    }
-  }
-
-  return replacements;
-}
-
-export function recordRecentTabReplacement(addedTabId: number, removedTabId: number): void {
-  pruneRecentTabReplacements();
-  recentTabReplacementByRemovedTabId.set(removedTabId, {
-    addedTabId,
-    recordedAt: Date.now(),
-  });
-}
 
 async function notifyReconcileSuppression(
   windowId: number,
@@ -2120,7 +2079,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   const liveBrowserTabsById = await getLiveReconcileBrowserTabsById(
     browserWindowId
   );
-  const replacementBrowserTabIdsByOriginalId = getReplacementBrowserTabIdsByOriginalId(
+  const replacementBrowserTabIdsByOriginalId = await getReplacementBrowserTabIdsByOriginalId(
     existingMappings
       .map((mapping) => mapping.browserTabId)
       .filter((browserTabId) => !liveBrowserTabsById.has(browserTabId))
@@ -2477,27 +2436,32 @@ async function getLiveReconcileBrowserTabsById(browserWindowId: number): Promise
 }
 
 async function getBrowserTabPresenceById(browserTabIds: readonly number[]): Promise<Map<number, ReconcileBrowserTabPresence>> {
-  const browserTabs = await Promise.all(browserTabIds.map(async (browserTabId) => {
+  const browserTabs = await Promise.all(browserTabIds.map(async (browserTabId): Promise<ReconcileBrowserTabPresence | null> => {
     try {
       const tab = await browser.tabs.get(browserTabId);
       if (tab.id === undefined || tab.windowId === undefined) {
         return null;
       }
 
+      const url = getTabNavigationUrl(tab);
+
       return {
         browserTabId: tab.id,
         windowId: tab.windowId,
+        index: tab.index ?? Number.MAX_SAFE_INTEGER,
+        url,
+        title: tab.title || "Untitled",
+        favicon: tab.favIconUrl,
+        pinned: tab.pinned ?? false,
+        hasSyncableUrl: !!url && isSyncableTabUrl(url),
       };
     } catch {
       return null;
     }
   }));
 
-  return new Map(
-    browserTabs
-      .filter((tab): tab is ReconcileBrowserTabPresence => tab !== null)
-      .map((tab) => [tab.browserTabId, tab] as const)
-  );
+  const presentBrowserTabs = browserTabs.filter((tab): tab is ReconcileBrowserTabPresence => tab !== null);
+  return new Map(presentBrowserTabs.map((tab) => [tab.browserTabId, tab] as const));
 }
 
 // ============================================
@@ -2797,7 +2761,7 @@ export async function resetExtensionLocalStateForTests(): Promise<void> {
   yjsStorageReadyPromise = null;
   settingsCache = null;
   groupWorkspaceCache.clear();
-  recentTabReplacementByRemovedTabId.clear();
+  await resetRecentTabReplacementStateForTests();
 
   await db.transaction(
     "rw",

@@ -29,7 +29,26 @@ import { broadcastDbInvalidated } from "./dbBroadcast";
 import { profileExtensionDiagnosticStep, recordExtensionDiagnostic } from "./diagnostics";
 import { diffWorkspaceListenerIds, mergeMaterializerCause, DEFAULT_UPDATE_CAUSE } from "./materializerPlan";
 import { getTabNavigationUrl } from "./browserTabs";
-import { applyReconcileOrderMutations, planReconcileOrderMutations } from "./reconcileOrder";
+import {
+  applyReconcileOrderMutationsForTarget,
+  planReconcileOrderMutationsForTarget,
+  rebaseAndApplyReconcileOrderStateForTarget,
+  rebaseReconcileOrderStateForTarget,
+} from "./reconcileOrder";
+import {
+  buildSnapshotTabsFromOrder,
+  isSyncWindowNoOp,
+  resolveSnapshotOrderForReconcile,
+  shouldCreatePeriodicSnapshot,
+  shouldPersistPeriodicSnapshotForSyncWindow,
+} from "./reconcileSnapshot";
+import {
+  finalizeRevalidatedReconcilePlan,
+  type ReconcileBrowserTabPresence,
+  getReconcileLiveBrowserTabSnapshot,
+  type ReconcileLiveBrowserTabSnapshot,
+  revalidatePlannedTabUpserts,
+} from "./reconcileUpserts";
 import { planTabGroupReconcile } from "./reconcilePlan";
 import { syncWindowFromTabGroup } from "./windowAutoUpdate";
 
@@ -67,6 +86,52 @@ type ReconcileSuppressionControl = {
 };
 
 const RELINK_RECONCILE_SUPPRESSION_TAIL_MS = 300;
+const RECENT_TAB_REPLACEMENT_TTL_MS = 60_000;
+
+interface RecentTabReplacement {
+  addedTabId: number;
+  recordedAt: number;
+}
+
+const recentTabReplacementByRemovedTabId = new Map<number, RecentTabReplacement>();
+
+function pruneRecentTabReplacements(now = Date.now()): void {
+  for (const [removedTabId, replacement] of recentTabReplacementByRemovedTabId) {
+    if (now - replacement.recordedAt > RECENT_TAB_REPLACEMENT_TTL_MS) {
+      recentTabReplacementByRemovedTabId.delete(removedTabId);
+    }
+  }
+}
+
+function getReplacementBrowserTabIdsByOriginalId(browserTabIds: readonly number[]): Map<number, number> {
+  pruneRecentTabReplacements();
+
+  const replacements = new Map<number, number>();
+  for (const browserTabId of new Set(browserTabIds)) {
+    let currentTabId = browserTabId;
+    const seenTabIds = new Set<number>([browserTabId]);
+
+    while (true) {
+      const replacement = recentTabReplacementByRemovedTabId.get(currentTabId);
+      if (!replacement) break;
+      if (seenTabIds.has(replacement.addedTabId)) break;
+
+      replacements.set(browserTabId, replacement.addedTabId);
+      seenTabIds.add(replacement.addedTabId);
+      currentTabId = replacement.addedTabId;
+    }
+  }
+
+  return replacements;
+}
+
+export function recordRecentTabReplacement(addedTabId: number, removedTabId: number): void {
+  pruneRecentTabReplacements();
+  recentTabReplacementByRemovedTabId.set(removedTabId, {
+    addedTabId,
+    recordedAt: Date.now(),
+  });
+}
 
 async function notifyReconcileSuppression(
   windowId: number,
@@ -1983,8 +2048,6 @@ export async function createEmptyLinkedTabGroupInNewWindow(params: {
 
 export async function syncTabGroupFromWindow(browserWindowId: number, groupId: string): Promise<void> {
   const startedAt = highResNowMs();
-  awaitexport async function syncTabGroupFromWindow(browserWindowId: number, groupId: string): Promise<void> {
-  const startedAt = highResNowMs();
   await ensureYjsStorageReady();
   const resolved = await findWorkspaceForGroupId(groupId);
   const group = resolved.group;
@@ -2031,15 +2094,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
     if (entry) previousEntriesById.set(entryId, entry);
   }
 
-  function areStringArraysEqual(a: string[], b: string[]): boolean {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (a[i] !== b[i]) return false;
-    }
-    return true;
-  }
-
-  const plan = planTabGroupReconcile({
+  const initialPlan = planTabGroupReconcile({
     browserTabs: syncedTabs
       .map((tab) => {
         const url = getTabNavigationUrl(tab);
@@ -2062,13 +2117,125 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
     generateId,
   });
 
-  const orderChanged = previousOrder.length !== plan.nextOrder.length || previousOrder.some((id, index) => id !== plan.nextOrder[index]);
-  const upserts = plan.plannedTabUpserts.filter((t) => t.needsUpsert);
-  const orderPlan = orderChanged ? planReconcileOrderMutations(previousOrder, plan.nextOrder) : null;
-  const hasDocChanges = orderChanged || upserts.length > 0 || plan.closedEntryIds.length > 0;
+  const liveBrowserTabsById = await getLiveReconcileBrowserTabsById(
+    browserWindowId
+  );
+  const replacementBrowserTabIdsByOriginalId = getReplacementBrowserTabIdsByOriginalId(
+    existingMappings
+      .map((mapping) => mapping.browserTabId)
+      .filter((browserTabId) => !liveBrowserTabsById.has(browserTabId))
+  );
+  const replacementBrowserTabIds = new Set(replacementBrowserTabIdsByOriginalId.values());
+  const browserTabPresenceById = await getBrowserTabPresenceById(
+    Array.from(replacementBrowserTabIds)
+  );
+  const replacementBrowserTabsById = new Map(
+    Array.from(browserTabPresenceById.entries()).filter(([browserTabId]) => replacementBrowserTabIds.has(browserTabId))
+  );
+  const plannedTabUpserts = revalidatePlannedTabUpserts({
+    plannedTabUpserts: initialPlan.plannedTabUpserts,
+    previousOrder,
+    previousEntriesById,
+    existingMappings,
+    groupId,
+    expectedWindowId: browserWindowId,
+    liveBrowserTabsById,
+    replacementBrowserTabIdsByOriginalId,
+    replacementBrowserTabsById,
+    timestamp,
+    generateId,
+  });
+  const plan = finalizeRevalidatedReconcilePlan({
+    initialTabsScanned: initialPlan.counts.tabsScanned,
+    groupId,
+    previousOrder,
+    previousEntriesById,
+    existingMappings,
+    plannedTabUpserts,
+  });
+  const upserts = plannedTabUpserts.filter((t) => t.needsUpsert);
+  const liveSyncedTabCount = plannedTabUpserts.length;
+  const plannedAnchorOrder = plannedTabUpserts.map((entry) => entry.entryId);
+  const plannedEntriesById = new Map(plannedTabUpserts.map((entry) => [entry.entryId, entry] as const));
   const hasMappingChanges = plan.mappingPuts.length > 0 || plan.removedEntryIds.length > 0;
+  const upsertEntryIds = new Set<string>(upserts.map((entry) => entry.entryId));
+  let rebasedOrderState: ReturnType<typeof rebaseReconcileOrderStateForTarget>;
 
-  if (!hasDocChanges && !hasMappingChanges) {
+  let snapshotDue = false;
+  let shouldSnapshot = false;
+  let snapshotCreated = false;
+  let snapshotTabCount = 0;
+
+  rebasedOrderState = rebaseReconcileOrderStateForTarget({
+    target: order,
+    plannedNextOrder: plan.nextOrder,
+    plannedAnchorOrder,
+    plannedClosedEntryIds: plan.closedEntryIds,
+    upsertEntryIds,
+    hasEntry: (entryId) => yTabs.has(entryId),
+  });
+  let orderPlan = planReconcileOrderMutationsForTarget(order, rebasedOrderState.nextOrder);
+  let orderChanged = orderPlan.operations.length > 0;
+  let hasDocChanges = orderChanged || upserts.length > 0 || rebasedOrderState.closedEntryIds.length > 0;
+
+  const settings = await getAppSettings();
+  if (settings.snapshotsEnabled && liveSyncedTabCount > 0) {
+    const latestSnapshot = await profileExtensionDiagnosticStep(
+      {
+        operation: "dexie.query",
+        profileKey: "dexie.query.reconcile.latest-snapshot",
+        cause: "sync-window",
+        ids: {
+          windowId: browserWindowId,
+          groupId,
+        },
+        onSuccess: (snapshot) => ({
+          counts: {
+            rows: snapshot ? 1 : 0,
+          },
+        }),
+      },
+      () =>
+        db.tabGroupSnapshots
+          .where("[groupId+createdAt]")
+          .between([groupId, 0], [groupId, Number.MAX_SAFE_INTEGER])
+          .last()
+    );
+
+    const snapshotCandidateOrder = resolveSnapshotOrderForReconcile({
+      hasDocChanges,
+      liveOrder: order.toArray(),
+      rebasedOrder: rebasedOrderState.nextOrder,
+    });
+    snapshotDue = shouldCreatePeriodicSnapshot({
+      snapshotsEnabled: settings.snapshotsEnabled,
+      syncedTabCount: liveSyncedTabCount,
+      timestamp,
+      latestSnapshotCreatedAt: latestSnapshot?.createdAt,
+      snapshotIntervalMs: settings.snapshotIntervalMs,
+    });
+  }
+
+  shouldSnapshot = shouldPersistPeriodicSnapshotForSyncWindow({
+    snapshotDue,
+    hasDocChanges,
+    hasMappingChanges,
+    liveSyncedTabCount,
+  });
+
+  const buildReconcileCounts = () => ({
+    ...plan.counts,
+    tabsChanged: upserts.length + (orderChanged ? 1 : 0),
+    deletions: rebasedOrderState.closedEntryIds.length,
+  });
+
+  if (
+    isSyncWindowNoOp({
+      hasDocChanges,
+      hasMappingChanges,
+      shouldSnapshot,
+    })
+  ) {
     await recordExtensionDiagnostic({
       operation: "reconcile.sync-window",
       status: "success",
@@ -2080,7 +2247,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
         workspaceId: group.workspaceId,
       },
       counts: {
-        ...plan.counts,
+        ...buildReconcileCounts(),
         tabsScanned: syncedTabs.length,
         removedMappings: 0,
         orderMoved: 0,
@@ -2096,7 +2263,9 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
 
   if (hasDocChanges) {
     const yjsWriteStartedAt = highResNowMs();
+    let wroteDocChanges = false;
     wsDoc.transact(() => {
+      // Upsert any tabs whose syncable fields changed.
       for (const t of upserts) {
         yTabs.set(t.entryId, {
           id: t.entryId,
@@ -2110,24 +2279,77 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
         });
       }
 
+      const liveOrderResult = rebaseAndApplyReconcileOrderStateForTarget({
+        target: order,
+        plannedNextOrder: plan.nextOrder,
+        plannedAnchorOrder,
+        plannedClosedEntryIds: plan.closedEntryIds,
+        upsertEntryIds,
+        hasEntry: (entryId) => yTabs.has(entryId),
+      });
+      rebasedOrderState = liveOrderResult.rebasedOrderState;
+      orderPlan = liveOrderResult.orderPlan;
+      orderChanged = liveOrderResult.orderChanged;
+      hasDocChanges = orderChanged || upserts.length > 0 || rebasedOrderState.closedEntryIds.length > 0;
+      shouldSnapshot = shouldPersistPeriodicSnapshotForSyncWindow({
+        snapshotDue,
+        hasDocChanges,
+        hasMappingChanges,
+        liveSyncedTabCount,
+      });
+
+      if (!hasDocChanges) {
+        return;
+      }
+
+      // Delete tabs that were closed in the window.
+      for (const tabEntryId of rebasedOrderState.closedEntryIds) {
+        yTabs.delete(tabEntryId);
+      }
+
+      // Only bump the group timestamp once the live rebase confirms the
+      // transaction still contains a real doc mutation.
       const currentGroup = yGroups.get(groupId);
+      wroteDocChanges = true;
       if (currentGroup) {
         yGroups.set(groupId, { ...currentGroup, updatedAt: timestamp });
       }
-
-      if (orderPlan) {
-        applyReconcileOrderMutations(order, orderPlan);
-      }
-
-      for (const tabEntryId of plan.closedEntryIds) {
-        yTabs.delete(tabEntryId);
-      }
     }, createLocalReconcileOrigin({ windowId: browserWindowId, groupId, reason: "sync-window" }));
+    if (wroteDocChanges) {
+      await recordExtensionDiagnostic({
+        operation: "reconcile.write-yjs",
+        profileKey: "reconcile.write-yjs.sync-window",
+        status: "success",
+        durationMs: highResNowMs() - yjsWriteStartedAt,
+        cause: "sync-window",
+        ids: {
+          windowId: browserWindowId,
+          groupId,
+          workspaceId: group.workspaceId,
+        },
+        counts: {
+          upserts: upserts.length,
+          closedTabs: rebasedOrderState.closedEntryIds.length,
+          orderChanged: orderChanged ? 1 : 0,
+          orderMoved: orderPlan?.counts.moved ?? 0,
+          orderInserted: orderPlan?.counts.inserted ?? 0,
+          orderDeleted: orderPlan?.counts.deleted ?? 0,
+        },
+      });
+    }
+  }
+
+  if (
+    isSyncWindowNoOp({
+      hasDocChanges,
+      hasMappingChanges,
+      shouldSnapshot,
+    })
+  ) {
     await recordExtensionDiagnostic({
-      operation: "reconcile.write-yjs",
-      profileKey: "reconcile.write-yjs.sync-window",
+      operation: "reconcile.sync-window",
       status: "success",
-      durationMs: highResNowMs() - yjsWriteStartedAt,
+      durationMs: elapsedHighResMs(startedAt),
       cause: "sync-window",
       ids: {
         windowId: browserWindowId,
@@ -2135,14 +2357,18 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
         workspaceId: group.workspaceId,
       },
       counts: {
-        upserts: upserts.length,
-        closedTabs: plan.closedEntryIds.length,
-        orderChanged: orderChanged ? 1 : 0,
-        orderMoved: orderPlan?.counts.moved ?? 0,
-        orderInserted: orderPlan?.counts.inserted ?? 0,
-        orderDeleted: orderPlan?.counts.deleted ?? 0,
+        ...buildReconcileCounts(),
+        tabsScanned: syncedTabs.length,
+        removedMappings: 0,
+        orderMoved: 0,
+        orderInserted: 0,
+        orderDeleted: 0,
+        snapshotCreated: 0,
+        snapshotTabs: 0,
       },
+      noOp: true,
     });
+    return;
   }
 
   if (hasMappingChanges) {
@@ -2173,73 +2399,46 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
     });
   }
 
-  let shouldSnapshot = false;
-  let snapshotTabCount = 0;
+  if (shouldSnapshot) {
+    const snapshotOrder = resolveSnapshotOrderForReconcile({
+      hasDocChanges,
+      liveOrder: order.toArray(),
+      rebasedOrder: rebasedOrderState.nextOrder,
+    });
+    const snapshotTabs = buildSnapshotTabsFromOrder({
+      order: snapshotOrder,
+      getEntry: (entryId) => yTabs.get(entryId),
+    });
+    snapshotTabCount = snapshotTabs.length;
 
-  if (hasDocChanges) {
-    const settings = await getAppSettings();
-    if (settings.snapshotsEnabled && syncedTabs.length > 0) {
-      const latestSnapshot = await profileExtensionDiagnosticStep(
+    if (snapshotTabs.length > 0) {
+      await profileExtensionDiagnosticStep(
         {
-          operation: "dexie.query",
-          profileKey: "dexie.query.reconcile.latest-snapshot",
+          operation: "dexie.write",
+          profileKey: "dexie.write.reconcile.snapshot-create",
           cause: "sync-window",
           ids: {
             windowId: browserWindowId,
             groupId,
+            workspaceId: group.workspaceId,
           },
-          onSuccess: (snapshot) => ({
-            counts: {
-              rows: snapshot ? 1 : 0,
-            },
-          }),
+          counts: {
+            tabs: snapshotTabs.length,
+          },
         },
         () =>
-          db.tabGroupSnapshots
-            .where("[groupId+createdAt]")
-            .between([groupId, 0], [groupId, Number.MAX_SAFE_INTEGER])
-            .last()
+          db.tabGroupSnapshots.add({
+            id: generateId(),
+            groupId,
+            workspaceId: group.workspaceId,
+            name: `${group.name} (Auto)`,
+            reason: "periodic",
+            createdAt: timestamp,
+            tabs: snapshotTabs,
+          })
       );
-
-      shouldSnapshot = !latestSnapshot || timestamp - latestSnapshot.createdAt >= settings.snapshotIntervalMs;
+      snapshotCreated = true;
     }
-  }
-
-  if (shouldSnapshot) {
-    const snapshotTabs = syncedTabs.map((t, position) => ({
-      url: getTabNavigationUrl(t)!,
-      title: t.title || "Untitled",
-      favicon: t.favIconUrl,
-      pinned: t.pinned || false,
-      position,
-    }));
-    snapshotTabCount = snapshotTabs.length;
-
-    await profileExtensionDiagnosticStep(
-      {
-        operation: "dexie.write",
-        profileKey: "dexie.write.reconcile.snapshot-create",
-        cause: "sync-window",
-        ids: {
-          windowId: browserWindowId,
-          groupId,
-          workspaceId: group.workspaceId,
-        },
-        counts: {
-          tabs: snapshotTabs.length,
-        },
-      },
-      () =>
-        db.tabGroupSnapshots.add({
-          id: generateId(),
-          groupId,
-          workspaceId: group.workspaceId,
-          name: `${group.name} (Auto)`,
-          reason: "periodic",
-          createdAt: timestamp,
-          tabs: snapshotTabs,
-        })
-    );
   }
 
   await recordExtensionDiagnostic({
@@ -2253,18 +2452,54 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
       workspaceId: group.workspaceId,
     },
     counts: {
-      ...plan.counts,
+      ...buildReconcileCounts(),
       tabsScanned: syncedTabs.length,
       removedMappings: plan.removedEntryIds.length,
       orderMoved: orderPlan?.counts.moved ?? 0,
       orderInserted: orderPlan?.counts.inserted ?? 0,
       orderDeleted: orderPlan?.counts.deleted ?? 0,
-      snapshotCreated: shouldSnapshot ? 1 : 0,
+      snapshotCreated: snapshotCreated ? 1 : 0,
       snapshotTabs: snapshotTabCount,
     },
-    noOp: false,
+    noOp: !hasDocChanges && !hasMappingChanges && !snapshotCreated,
   });
 }
+
+async function getLiveReconcileBrowserTabsById(browserWindowId: number): Promise<Map<number, ReconcileLiveBrowserTabSnapshot>> {
+  const liveTabs = await browser.tabs.query({ windowId: browserWindowId });
+
+  return new Map(
+    liveTabs
+      .map((tab) => getReconcileLiveBrowserTabSnapshot(tab))
+      .filter((tab): tab is ReconcileLiveBrowserTabSnapshot => tab !== null && isSyncableTabUrl(tab.url))
+      .map((tab) => [tab.browserTabId, tab] as const)
+  );
+}
+
+async function getBrowserTabPresenceById(browserTabIds: readonly number[]): Promise<Map<number, ReconcileBrowserTabPresence>> {
+  const browserTabs = await Promise.all(browserTabIds.map(async (browserTabId) => {
+    try {
+      const tab = await browser.tabs.get(browserTabId);
+      if (tab.id === undefined || tab.windowId === undefined) {
+        return null;
+      }
+
+      return {
+        browserTabId: tab.id,
+        windowId: tab.windowId,
+      };
+    } catch {
+      return null;
+    }
+  }));
+
+  return new Map(
+    browserTabs
+      .filter((tab): tab is ReconcileBrowserTabPresence => tab !== null)
+      .map((tab) => [tab.browserTabId, tab] as const)
+  );
+}
+
 // ============================================
 // Workspace History (local)
 // ============================================
@@ -2562,6 +2797,7 @@ export async function resetExtensionLocalStateForTests(): Promise<void> {
   yjsStorageReadyPromise = null;
   settingsCache = null;
   groupWorkspaceCache.clear();
+  recentTabReplacementByRemovedTabId.clear();
 
   await db.transaction(
     "rw",

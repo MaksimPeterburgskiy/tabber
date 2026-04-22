@@ -17,6 +17,7 @@ import {
     getWindowMappingByBrowserId,
     linkWindowToTabGroup,
     recordWorkspaceVisitForGroup,
+    recordRecentTabReplacement,
     resetExtensionLocalStateForTests,
     seedWorkspaceFixtureForTests,
     setYjsMaterializerActive,
@@ -1789,6 +1790,19 @@ export default defineBackground(() => {
 
     console.debug(`[Tabber] Tab created in window ${tab.windowId}: tab ${tab.id ?? "unknown"}`);
     scheduleReconcile(tab.windowId, "tab-created");
+  });
+
+  browser.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
+    recordRecentTabReplacement(addedTabId, removedTabId);
+
+    try {
+      const tab = await browser.tabs.get(addedTabId);
+      if (tab.windowId !== undefined) {
+        scheduleReconcile(tab.windowId, "tab-replaced");
+      }
+    } catch (err) {
+      console.warn("[Tabber] Failed to handle tab replacement:", err);
+    }
   });
 
   // Trigger reconcile when a tab is reordered.

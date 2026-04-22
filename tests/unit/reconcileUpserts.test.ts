@@ -298,7 +298,19 @@ describe("revalidatePlannedTabUpserts", () => {
       expectedWindowId: 9,
       liveBrowserTabsById: new Map(),
       replacementBrowserTabIdsByOriginalId: new Map([[44, 55]]),
-      replacementBrowserTabsById: new Map([[55, { browserTabId: 55, windowId: 9 }]]),
+      replacementBrowserTabsById: new Map([[
+        55,
+        {
+          browserTabId: 55,
+          windowId: 9,
+          index: 0,
+          url: undefined,
+          title: "Before",
+          favicon: undefined,
+          pinned: false,
+          hasSyncableUrl: false,
+        },
+      ]]),
       timestamp: 10,
       generateId: () => "generated-entry-replaced",
     });
@@ -331,6 +343,71 @@ describe("revalidatePlannedTabUpserts", () => {
       { tabEntryId: "entry-replaced", browserTabId: 55, groupId: "group-1" },
     ]);
     expect(finalizedPlan.removedEntryIds).toEqual([]);
+  });
+
+  it("treats a blank replacement url as the same no-navigation window Chrome reports before commit", () => {
+    const previousEntriesById = new Map([
+      [
+        "entry-replaced",
+        {
+          id: "entry-replaced",
+          groupId: "group-1",
+          url: "https://example.com/before",
+          title: "Before",
+          pinned: false,
+          createdAt: 1,
+        },
+      ],
+    ]);
+
+    const revalidated = revalidatePlannedTabUpserts({
+      plannedTabUpserts: [
+        {
+          browserTabId: 44,
+          entryId: "entry-replaced",
+          url: "https://example.com/before",
+          title: "Before",
+          pinned: false,
+          createdAt: 1,
+          needsUpsert: false,
+        },
+      ],
+      previousOrder: ["entry-replaced"],
+      previousEntriesById,
+      existingMappings: [{ tabEntryId: "entry-replaced", browserTabId: 44, groupId: "group-1" }],
+      groupId: "group-1",
+      expectedWindowId: 9,
+      liveBrowserTabsById: new Map(),
+      replacementBrowserTabIdsByOriginalId: new Map([[44, 55]]),
+      replacementBrowserTabsById: new Map([[
+        55,
+        {
+          browserTabId: 55,
+          windowId: 9,
+          index: 0,
+          url: "",
+          title: "Before",
+          favicon: undefined,
+          pinned: false,
+          hasSyncableUrl: false,
+        },
+      ]]),
+      timestamp: 10,
+      generateId: () => "generated-entry-replaced",
+    });
+
+    expect(revalidated).toEqual([
+      {
+        browserTabId: 55,
+        entryId: "entry-replaced",
+        url: "https://example.com/before",
+        title: "Before",
+        favicon: undefined,
+        pinned: false,
+        createdAt: 1,
+        needsUpsert: false,
+      },
+    ]);
   });
 
   it("drops a replaced mapped entry when the replacement tab is already gone", () => {
@@ -408,7 +485,19 @@ describe("revalidatePlannedTabUpserts", () => {
       expectedWindowId: 9,
       liveBrowserTabsById: new Map(),
       replacementBrowserTabIdsByOriginalId: new Map([[44, 55]]),
-      replacementBrowserTabsById: new Map([[55, { browserTabId: 55, windowId: 12 }]]),
+      replacementBrowserTabsById: new Map([[
+        55,
+        {
+          browserTabId: 55,
+          windowId: 12,
+          index: 0,
+          url: undefined,
+          title: "Before",
+          favicon: undefined,
+          pinned: false,
+          hasSyncableUrl: false,
+        },
+      ]]),
       timestamp: 10,
       generateId: () => "generated-entry-replaced",
     });
@@ -691,7 +780,19 @@ describe("revalidatePlannedTabUpserts", () => {
         ],
       ]),
       replacementBrowserTabIdsByOriginalId: new Map([[44, 55]]),
-      replacementBrowserTabsById: new Map([[55, { browserTabId: 55, windowId: 9 }]]),
+      replacementBrowserTabsById: new Map([[
+        55,
+        {
+          browserTabId: 55,
+          windowId: 9,
+          index: 0,
+          url: undefined,
+          title: "Before",
+          favicon: undefined,
+          pinned: false,
+          hasSyncableUrl: false,
+        },
+      ]]),
       timestamp: 10,
       generateId: () => "generated-entry-live",
     });
@@ -872,7 +973,7 @@ describe("revalidatePlannedTabUpserts", () => {
     ]);
   });
 
-  it("retains a confirmed non-syncable replacement even when the removed tab never appears in the planned snapshot", () => {
+  it("drops a confirmed non-syncable replacement when the removed tab never appears in the planned snapshot", () => {
     const previousEntriesById = new Map([
       [
         "entry-replaced",
@@ -896,23 +997,24 @@ describe("revalidatePlannedTabUpserts", () => {
       expectedWindowId: 9,
       liveBrowserTabsById: new Map(),
       replacementBrowserTabIdsByOriginalId: new Map([[44, 55]]),
-      replacementBrowserTabsById: new Map([[55, { browserTabId: 55, windowId: 9 }]]),
+      replacementBrowserTabsById: new Map([[
+        55,
+        {
+          browserTabId: 55,
+          windowId: 9,
+          index: 0,
+          url: "chrome://newtab/",
+          title: "New Tab",
+          favicon: undefined,
+          pinned: false,
+          hasSyncableUrl: false,
+        },
+      ]]),
       timestamp: 10,
       generateId: () => "generated-entry-live",
     });
 
-    expect(revalidated).toEqual([
-      {
-        browserTabId: 55,
-        entryId: "entry-replaced",
-        url: "https://example.com/before",
-        title: "Before",
-        favicon: undefined,
-        pinned: false,
-        createdAt: 1,
-        needsUpsert: false,
-      },
-    ]);
+    expect(revalidated).toEqual([]);
 
     const finalizedPlan = finalizeRevalidatedReconcilePlan({
       initialTabsScanned: 0,
@@ -923,12 +1025,10 @@ describe("revalidatePlannedTabUpserts", () => {
       plannedTabUpserts: revalidated,
     });
 
-    expect(finalizedPlan.nextOrder).toEqual(["entry-replaced"]);
-    expect(finalizedPlan.closedEntryIds).toEqual([]);
-    expect(finalizedPlan.mappingPuts).toEqual([
-      { tabEntryId: "entry-replaced", browserTabId: 55, groupId: "group-1" },
-    ]);
-    expect(finalizedPlan.removedEntryIds).toEqual([]);
+    expect(finalizedPlan.nextOrder).toEqual([]);
+    expect(finalizedPlan.closedEntryIds).toEqual(["entry-replaced"]);
+    expect(finalizedPlan.mappingPuts).toEqual([]);
+    expect(finalizedPlan.removedEntryIds).toEqual(["entry-replaced"]);
   });
 
   it("drops a planned upsert when the tab moved into a different window before live revalidation", () => {

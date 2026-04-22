@@ -193,4 +193,15 @@ describe("shouldPersistPeriodicSnapshotForSyncWindow", () => {
       })
     ).toBe(false);
   });
+
+  it("still skips interval snapshots when retained replacement placeholders exist but no live syncable tabs remain", () => {
+    expect(
+      shouldPersistPeriodicSnapshotForSyncWindow({
+        snapshotDue: true,
+        hasDocChanges: true,
+        hasMappingChanges: false,
+        liveSyncedTabCount: 0,
+      })
+    ).toBe(false);
+  });
 });

@@ -2113,7 +2113,9 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
     plannedTabUpserts,
   });
   const upserts = plannedTabUpserts.filter((t) => t.needsUpsert);
-  const liveSyncedTabCount = plannedTabUpserts.length;
+  // Snapshot gating should track truly live syncable browser tabs, not retained
+  // replacement placeholders that still lack a syncable URL.
+  const liveSyncedTabCount = liveBrowserTabsById.size;
   const plannedAnchorOrder = plannedTabUpserts.map((entry) => entry.entryId);
   const plannedEntriesById = new Map(plannedTabUpserts.map((entry) => [entry.entryId, entry] as const));
   const hasMappingChanges = plan.mappingPuts.length > 0 || plan.removedEntryIds.length > 0;

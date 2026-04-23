@@ -2,6 +2,7 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import {
+  TABBER_YJS_WORKSPACE_GROUPS_MAP_KEY,
   TABBER_YJS_WORKSPACE_GROUP_TABS_MAP_KEY,
   TABBER_YJS_WORKSPACE_TABS_MAP_KEY,
 } from "../../packages/shared/src/sync/yjs";
@@ -232,5 +233,50 @@ describe("db incremental materializer", () => {
       replacementOrder[2],
       replacementOrder[0],
     ]);
+  });
+
+  it("materializes tabs for a group when the group record arrives after its tab state", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Late Group Record",
+      groupCount: 1,
+      tabsPerGroup: 2,
+    });
+    const [groupId] = fixture.groupIds;
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const tabsBefore = await getTabEntriesForGroup(groupId);
+    const workspaceHandle = await getWorkspaceDocHandle(fixture.workspaceId);
+    const yGroups = workspaceHandle.doc.getMap<Record<string, unknown>>(TABBER_YJS_WORKSPACE_GROUPS_MAP_KEY);
+    const { yTabs, yGroupTabsMap } = await getWorkspaceTypes(fixture.workspaceId);
+    const groupRecord = yGroups.get(groupId);
+    const order = yGroupTabsMap.get(groupId);
+
+    expect(groupRecord).toBeDefined();
+    expect(order).toBeDefined();
+
+    workspaceHandle.doc.transact(() => {
+      yGroups.delete(groupId);
+    });
+    await waitForMaterializerIdleForTests();
+
+    expect(await getTabGroup(groupId)).toBeUndefined();
+    expect(await getTabEntriesForGroup(groupId)).toEqual([]);
+
+    workspaceHandle.doc.transact(() => {
+      yGroups.set(groupId, groupRecord!);
+    });
+    await waitForMaterializerIdleForTests();
+
+    expect(await getTabGroup(groupId)).toBeDefined();
+    expect((await getTabEntriesForGroup(groupId)).map((tab) => tab.id)).toEqual(
+      tabsBefore.map((tab) => tab.id)
+    );
+
+    // Keep the order array in use so the scenario reflects an earlier tab/order update
+    // that arrived before the group record was reintroduced.
+    expect(order!.toArray()).toEqual(tabsBefore.map((tab) => tab.id));
+    expect(yTabs.size).toBeGreaterThanOrEqual(tabsBefore.length);
   });
 });

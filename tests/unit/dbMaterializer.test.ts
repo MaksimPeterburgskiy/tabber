@@ -2,6 +2,7 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import {
+  TABBER_YJS_ROOT_WORKSPACES_MAP_KEY,
   TABBER_YJS_WORKSPACE_GROUPS_MAP_KEY,
   TABBER_YJS_WORKSPACE_GROUP_TABS_MAP_KEY,
   TABBER_YJS_WORKSPACE_TABS_MAP_KEY,
@@ -12,6 +13,7 @@ import {
   getSessionByBrowserWindowId,
   getTabEntriesForGroup,
   getTabGroup,
+  getWorkspace,
   getTabMapping,
   getWindowMapping,
   resetExtensionLocalStateForTests,
@@ -24,7 +26,7 @@ import {
   waitForMaterializerIdleForTests,
 } from "../../apps/extension/src/lib/db";
 import { recordExtensionDiagnostic } from "../../apps/extension/src/lib/diagnostics";
-import { getWorkspaceDocHandle } from "../../apps/extension/src/lib/yjs";
+import { getRootDocHandle, getWorkspaceDocHandle } from "../../apps/extension/src/lib/yjs";
 
 vi.mock("../../apps/extension/src/lib/diagnostics", () => ({
   profileExtensionDiagnosticStep: async <T>(_event: unknown, run: () => Promise<T>) => run(),
@@ -86,6 +88,8 @@ describe("db incremental materializer", () => {
   beforeEach(async () => {
     (globalThis as typeof globalThis & { browser?: ReturnType<typeof createMockBrowser> }).browser =
       createMockBrowser();
+    vi.mocked(recordExtensionDiagnostic).mockReset();
+    vi.mocked(recordExtensionDiagnostic).mockResolvedValue(undefined);
     await resetExtensionLocalStateForTests();
   });
 
@@ -355,5 +359,109 @@ describe("db incremental materializer", () => {
     expect(
       diagnosticEvents.some((event) => event.operation === "materialize.root" && event.status === "success")
     ).toBe(true);
+  });
+
+  it("retries deferred workspace work after an active pass fails", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Workspace Retry",
+      groupCount: 1,
+      tabsPerGroup: 2,
+    });
+    const [groupId] = fixture.groupIds;
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const tabsBefore = await getTabEntriesForGroup(groupId);
+    const firstTab = tabsBefore[0];
+    const secondTab = tabsBefore[1];
+    const { yTabs } = await getWorkspaceTypes(fixture.workspaceId);
+    const firstTabDoc = yTabs.get(firstTab.id);
+    const secondTabDoc = yTabs.get(secondTab.id);
+    expect(firstTabDoc).toBeDefined();
+    expect(secondTabDoc).toBeDefined();
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let injectedDeferredWork = false;
+    let threw = false;
+    const workspaceHandle = await getWorkspaceDocHandle(fixture.workspaceId);
+    vi.mocked(recordExtensionDiagnostic).mockImplementation(async (event) => {
+      if (event.operation === "materialize.workspace" && event.status === "success" && !threw) {
+        injectedDeferredWork = true;
+        workspaceHandle.doc.transact(() => {
+          yTabs.set(secondTab.id, {
+            ...secondTabDoc!,
+            title: "deferred retry title",
+            updatedAt:
+              typeof secondTabDoc!.updatedAt === "number" ? secondTabDoc!.updatedAt + 1 : Date.now(),
+          });
+        });
+        threw = true;
+        throw new Error("forced workspace materializer failure");
+      }
+    });
+
+    workspaceHandle.doc.transact(() => {
+      yTabs.set(firstTab.id, {
+        ...firstTabDoc!,
+        title: "first pass title",
+        updatedAt:
+          typeof firstTabDoc!.updatedAt === "number" ? firstTabDoc!.updatedAt + 1 : Date.now(),
+      });
+    });
+
+    await waitForMaterializerIdleForTests();
+
+    const tabsAfter = await getTabEntriesForGroup(groupId);
+    expect(injectedDeferredWork).toBe(true);
+    expect(warnSpy).toHaveBeenCalled();
+    expect(tabsAfter.find((tab) => tab.id === firstTab.id)?.title).toBe("first pass title");
+    expect(tabsAfter.find((tab) => tab.id === secondTab.id)?.title).toBe("deferred retry title");
+  });
+
+  it("retries deferred root work after an active pass fails", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Root Retry",
+      groupCount: 1,
+      tabsPerGroup: 1,
+    });
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const rootHandle = await getRootDocHandle();
+    const yWorkspaces = rootHandle.doc.getMap<Record<string, unknown>>(TABBER_YJS_ROOT_WORKSPACES_MAP_KEY);
+    const workspaceDoc = yWorkspaces.get(fixture.workspaceId);
+    expect(workspaceDoc).toBeDefined();
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let injectedDeferredWork = false;
+    let threw = false;
+    vi.mocked(recordExtensionDiagnostic).mockImplementation(async (event) => {
+      if (event.operation === "materialize.root" && event.status === "success" && !threw) {
+        injectedDeferredWork = true;
+        rootHandle.doc.transact(() => {
+          yWorkspaces.set(fixture.workspaceId, {
+            ...workspaceDoc!,
+            name: "deferred root retry",
+          });
+        });
+        threw = true;
+        throw new Error("forced root materializer failure");
+      }
+    });
+
+    rootHandle.doc.transact(() => {
+      yWorkspaces.set(fixture.workspaceId, {
+        ...workspaceDoc!,
+        name: "first root pass",
+      });
+    });
+
+    await waitForMaterializerIdleForTests();
+
+    expect(injectedDeferredWork).toBe(true);
+    expect(warnSpy).toHaveBeenCalled();
+    expect((await getWorkspace(fixture.workspaceId))?.name).toBe("deferred root retry");
   });
 });

@@ -492,6 +492,28 @@ function notifyIdleWaiters(waiters: Array<() => void>): void {
   for (const resolve of pending) resolve();
 }
 
+function armRootMaterializeTimer(delayMs = 50): void {
+  if (rootMaterializerState.timer !== undefined || rootMaterializerState.running) return;
+  rootMaterializerState.timer = setTimeout(() => {
+    rootMaterializerState.timer = undefined;
+    void runRootMaterializerLoop().catch((err) => console.warn("[Tabber] Root materializer failed:", err));
+  }, delayMs) as unknown as number;
+}
+
+function armWorkspaceMaterializeTimer(
+  workspaceId: string,
+  state: WorkspaceMaterializerState = getWorkspaceMaterializerState(workspaceId),
+  delayMs = 50
+): void {
+  if (state.timer !== undefined || state.running) return;
+  state.timer = setTimeout(() => {
+    state.timer = undefined;
+    void runWorkspaceMaterializerLoop(workspaceId, state).catch((err) =>
+      console.warn("[Tabber] Workspace materializer failed:", { workspaceId, err })
+    );
+  }, delayMs) as unknown as number;
+}
+
 function isMaterializerActivationCurrent(expectedActivationId: number): boolean {
   return materializerActive && expectedActivationId === materializerActivationId;
 }
@@ -793,7 +815,9 @@ async function runRootMaterializerLoop(): Promise<void> {
     }
   } finally {
     rootMaterializerState.running = false;
-    if (!rootMaterializerState.dirty && rootMaterializerState.timer === undefined) {
+    if (rootMaterializerState.dirty) {
+      armRootMaterializeTimer(0);
+    } else if (rootMaterializerState.timer === undefined) {
       notifyIdleWaiters(rootMaterializerState.idleWaiters);
     }
   }
@@ -1195,7 +1219,11 @@ async function runWorkspaceMaterializerLoop(
     }
   } finally {
     state.running = false;
-    if (!state.dirty && state.timer === undefined) notifyIdleWaiters(state.idleWaiters);
+    if (state.dirty) {
+      armWorkspaceMaterializeTimer(workspaceId, state, 0);
+    } else if (state.timer === undefined) {
+      notifyIdleWaiters(state.idleWaiters);
+    }
   }
 }
 
@@ -1234,11 +1262,7 @@ function scheduleMaterializeRoot(cause: TabberDocUpdateCause = DEFAULT_UPDATE_CA
       generation: rootMaterializerState.generation,
     },
   });
-  if (rootMaterializerState.timer !== undefined || rootMaterializerState.running) return;
-  rootMaterializerState.timer = setTimeout(() => {
-    rootMaterializerState.timer = undefined;
-    void runRootMaterializerLoop().catch((err) => console.warn("[Tabber] Root materializer failed:", err));
-  }, 50) as unknown as number;
+  armRootMaterializeTimer();
 }
 
 function scheduleMaterializeWorkspace(
@@ -1268,13 +1292,7 @@ function scheduleMaterializeWorkspace(
       ...describeWorkspaceMaterializeInvalidation(state.queuedInvalidation),
     },
   });
-  if (state.timer !== undefined || state.running) return;
-  state.timer = setTimeout(() => {
-    state.timer = undefined;
-    void runWorkspaceMaterializerLoop(workspaceId, state).catch((err) =>
-      console.warn("[Tabber] Workspace materializer failed:", { workspaceId, err })
-    );
-  }, 50) as unknown as number;
+  armWorkspaceMaterializeTimer(workspaceId, state);
 }
 
 function collectTabInvalidationFromTabEvent(

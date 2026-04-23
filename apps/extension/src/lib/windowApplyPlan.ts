@@ -12,6 +12,7 @@ export interface ApplyExistingMapping {
 
 export interface ApplyExistingTab {
   browserTabId: number;
+  index: number;
   url?: string;
   pinned: boolean;
 }
@@ -38,6 +39,7 @@ export function planWindowApply(params: {
   desiredEntries: ApplyDesiredEntry[];
   existingMappings: ApplyExistingMapping[];
   initialSyncableTabs: ApplyExistingTab[];
+  retainedMappedTabsWithoutUrl?: ApplyExistingTab[];
 }): WindowApplyPlan {
   const desiredEntryIdSet = new Set(params.desiredEntries.map((entry) => entry.id));
   const existingMappingByEntryId = new Map<string, ApplyExistingMapping>();
@@ -57,6 +59,16 @@ export function planWindowApply(params: {
     else initialTabIdsByUrl.set(tab.url, [tab.browserTabId]);
   }
   const nextInitialTabIndexByUrl = new Map<string, number>();
+  const retainedMappedTabById = new Map(
+    (params.retainedMappedTabsWithoutUrl ?? []).map((tab) => [tab.browserTabId, tab] as const)
+  );
+  const currentOrderedIds = [...params.initialSyncableTabs, ...(params.retainedMappedTabsWithoutUrl ?? [])]
+    .slice()
+    .sort((left, right) => left.index - right.index)
+    .map((tab) => tab.browserTabId);
+
+  const getAssignableTabById = (browserTabId: number): ApplyExistingTab | undefined =>
+    initialById.get(browserTabId) ?? retainedMappedTabById.get(browserTabId);
 
   const usedTabIds = new Set<number>();
   const assignedTabIdByEntryId = new Map<string, number>();
@@ -64,7 +76,7 @@ export function planWindowApply(params: {
 
   for (const entry of params.desiredEntries) {
     const mappedTabId = mappedTabIdByEntryId.get(entry.id);
-    if (mappedTabId !== undefined && initialById.has(mappedTabId) && !usedTabIds.has(mappedTabId)) {
+    if (mappedTabId !== undefined && getAssignableTabById(mappedTabId) && !usedTabIds.has(mappedTabId)) {
       assignedTabIdByEntryId.set(entry.id, mappedTabId);
       usedTabIds.add(mappedTabId);
       continue;
@@ -100,11 +112,11 @@ export function planWindowApply(params: {
   for (const entry of params.desiredEntries) {
     const tabId = assignedTabIdByEntryId.get(entry.id);
     if (tabId === undefined) continue;
-    const tab = initialById.get(tabId);
+    const tab = getAssignableTabById(tabId);
     if (!tab) continue;
 
     const update: { tabId: number; url?: string; pinned?: boolean } = { tabId };
-    if (tab.url && tab.url !== entry.url) {
+    if (tab.url !== entry.url) {
       update.url = entry.url;
     }
     if (tab.pinned !== entry.pinned) {
@@ -118,8 +130,7 @@ export function planWindowApply(params: {
 
   const expectedOrderedAssignedIds = params.desiredEntries
     .map((entry) => assignedTabIdByEntryId.get(entry.id))
-    .filter((tabId): tabId is number => tabId !== undefined);
-  const currentOrderedIds = params.initialSyncableTabs.map((tab) => tab.browserTabId);
+    .filter((tabId): tabId is number => tabId !== undefined && getAssignableTabById(tabId) !== undefined);
   const orderUnchanged =
     expectedOrderedAssignedIds.length === currentOrderedIds.length &&
     expectedOrderedAssignedIds.every((tabId, index) => tabId === currentOrderedIds[index]);

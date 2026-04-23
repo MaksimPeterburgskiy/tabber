@@ -23,6 +23,7 @@ export interface ReconcileExistingMapping {
 }
 
 export interface PlannedTabUpsert {
+  browserTabId: number;
   entryId: string;
   url: string;
   title: string;
@@ -64,6 +65,8 @@ export function planTabGroupReconcile(params: {
   groupId: string;
   timestamp: number;
   generateId: () => string;
+  preferredEntryIdsByBrowserTabId?: ReadonlyMap<number, string>;
+  reservedEntryIds?: ReadonlySet<string>;
 }): ReconcilePlan {
   const currentBrowserTabIds = new Set<number>(params.browserTabs.map((tab) => tab.browserTabId));
   const previousOrderSet = new Set(params.previousOrder);
@@ -81,7 +84,21 @@ export function planTabGroupReconcile(params: {
     availableEntryIdsByUrl.set(existing.url, group);
   }
 
-  const usedEntryIds = new Set<string>();
+  const reservedPreferredBrowserTabIdByEntryId = new Map<string, number>();
+  for (const [browserTabId, preferredEntryId] of params.preferredEntryIdsByBrowserTabId ?? []) {
+    if (!params.previousEntriesById.has(preferredEntryId)) {
+      continue;
+    }
+
+    reservedPreferredBrowserTabIdByEntryId.set(preferredEntryId, browserTabId);
+  }
+
+  const isEntryIdReservedForOtherTab = (entryId: string, browserTabId: number): boolean => {
+    const reservedBrowserTabId = reservedPreferredBrowserTabIdByEntryId.get(entryId);
+    return reservedBrowserTabId !== undefined && reservedBrowserTabId !== browserTabId;
+  };
+
+  const usedEntryIds = new Set<string>(params.reservedEntryIds ?? []);
   const nextTabEntryIds: string[] = [];
   const mappingPuts: ReconcileExistingMapping[] = [];
   const plannedTabUpserts: PlannedTabUpsert[] = [];
@@ -97,19 +114,39 @@ export function planTabGroupReconcile(params: {
     if (
       existingMapping?.tabEntryId &&
       params.previousEntriesById.has(existingMapping.tabEntryId) &&
-      !usedEntryIds.has(existingMapping.tabEntryId)
+      !usedEntryIds.has(existingMapping.tabEntryId) &&
+      !isEntryIdReservedForOtherTab(existingMapping.tabEntryId, tab.browserTabId)
     ) {
       desiredEntryId = existingMapping.tabEntryId;
       stableIdReuses += 1;
     } else {
-      const candidates = availableEntryIdsByUrl.get(tab.url) ?? [];
-      const reused = candidates.find((id) => params.previousEntriesById.has(id) && !usedEntryIds.has(id));
-      if (reused) {
-        desiredEntryId = reused;
-        stableIdReuses += 1;
+      const preferredEntryId = params.preferredEntryIdsByBrowserTabId?.get(tab.browserTabId);
+      if (
+        preferredEntryId &&
+        !usedEntryIds.has(preferredEntryId) &&
+        !isEntryIdReservedForOtherTab(preferredEntryId, tab.browserTabId)
+      ) {
+        desiredEntryId = preferredEntryId;
+        if (params.previousEntriesById.has(preferredEntryId)) {
+          stableIdReuses += 1;
+        } else {
+          generatedIds += 1;
+        }
       } else {
-        desiredEntryId = params.generateId();
-        generatedIds += 1;
+        const candidates = availableEntryIdsByUrl.get(tab.url) ?? [];
+        const reused = candidates.find(
+          (id) =>
+            params.previousEntriesById.has(id) &&
+            !usedEntryIds.has(id) &&
+            !isEntryIdReservedForOtherTab(id, tab.browserTabId)
+        );
+        if (reused) {
+          desiredEntryId = reused;
+          stableIdReuses += 1;
+        } else {
+          desiredEntryId = params.generateId();
+          generatedIds += 1;
+        }
       }
     }
 
@@ -135,6 +172,7 @@ export function planTabGroupReconcile(params: {
       (existing.pinned ?? false) !== tab.pinned;
 
     plannedTabUpserts.push({
+      browserTabId: tab.browserTabId,
       entryId: desiredEntryId,
       url: tab.url,
       title: tab.title,

@@ -2,7 +2,7 @@
 
 ## 0) Goal
 
-Build a **local‑first browser extension** that organizes tabs into **Workspaces → Tab Groups (≈ windows) → Tabs**, keeps those groups **auto‑updating as you work**, and **syncs in near‑realtime across devices** with **local backups**, **history/versioning**, and an optional **E2EE “zero‑knowledge” hosted tier**.
+Build a **local‑first browser extension** that organizes tabs into **Workspaces → Tab Groups (≈ windows) → Tabs**, keeps those groups **auto‑updating as you work**, and **syncs in near‑realtime across devices** through a **trusted self-hosted server** with local backups, history/versioning, and encrypted transport.
 
 ---
 
@@ -33,13 +33,15 @@ Build a **local‑first browser extension** that organizes tabs into **Workspace
   - Search open tabs + saved tabs + history at **workspace / group / global** scopes.
 - **Privacy / hosting**
   - **Self‑host** with **no account required**.
-  - Optional **hosted tier** that is **client‑side encrypted** (server stores ciphertext only).
+  - v1 treats the self-hosted sync server as trusted infrastructure.
+  - Use TLS/HTTPS/WSS for encrypted communication whenever sync leaves localhost/LAN-safe development.
 
 ### Explicit non‑goals (v1)
 
 - Multi-user shared workspaces (collaboration) beyond “same person, multiple devices”.
 - Full text indexing of page content (only metadata like URL/title).
 - Enterprise policy management.
+- Hosted sync, accounts, billing, and zero-knowledge/client-side-encrypted server storage.
 
 ---
 
@@ -80,17 +82,18 @@ Remote changes should propagate **live** to linked windows. We are not planning 
 - **Service worker**: tab/window listeners, reconciliation (apply model → browser), durable persistence, message router.
 - **Pinned tab dashboard (extension page)**: full-screen dashboard + search when focused; quick label via dynamic tab title when not focused; can also host a long‑lived runtime for realtime sync if needed.
 - **Notes UI (future)**: Side Panel on Chromium; tab-based fallback on Firefox.
-- **IndexedDB**: local source of truth (encrypted-at-rest *by us* when E2EE is enabled).
+- **IndexedDB**: local source of truth / local materialized cache. Browser/profile disk encryption is outside v1 scope.
 
-**Sync server (self‑host + hosted)**
+**Sync server (self‑host)**
 - WebSocket endpoint for live fanout.
 - Durable storage for updates and snapshots.
-- Minimal auth (token) and optional account system for hosted billing.
+- Minimal auth with a long random sync token.
+- Transport security via TLS (`https://` + `wss://`) for any non-local deployment.
 
 ### 3.2 Local‑first data ownership
 
 - **Local is the source of truth**. Every device keeps a full local copy (or at least the workspaces it uses).
-- The server is a **relay + mailbox + durability layer** (especially for E2EE).
+- The server is a **trusted relay + mailbox + durability layer** for the same user across devices.
 
 ### 3.3 Sync core: CRDT + snapshots + history
 
@@ -101,7 +104,7 @@ Use a CRDT to guarantee convergence for the Workspace/Group/Tab graph, plus chec
 
 Store:
 - **State**: current Workspace/Group/Tab graph (CRDT).
-- **Restore points**: periodic encrypted snapshots/checkpoints (and “save session” snapshots) for recovery/undo.
+- **Restore points**: periodic snapshots/checkpoints (and “save session” snapshots) for recovery/undo.
 - **History**: a per‑workspace “visited pages” dataset (synced, retention default 30 days) optimized for search, not replay.
 
 Implementation detail (Dexie + Yjs):
@@ -147,10 +150,12 @@ Concrete choice:
 - SQLite (default) + optional Postgres
 - Docker + docker-compose
 
-### Crypto (E2EE mode)
-- Web Crypto API for AES‑GCM and HKDF
-- Argon2id (WASM) or PBKDF2 fallback
-- “Sync Key” pairing via QR / copy-paste for no-account onboarding
+### Security (v1 self-host)
+- Long random sync token for HTTP/WebSocket auth.
+- TLS for encrypted communication in production deployments (`https://` + `wss://`), typically via a reverse proxy such as Caddy, Nginx, or Traefik.
+- Plain `http://` / `ws://` remains acceptable for localhost development only.
+- Encrypted backup export can be added without changing the live sync protocol.
+- Client-side encrypted / zero-knowledge hosted sync is future work, not part of v1.
 
 ---
 
@@ -254,30 +259,23 @@ To prevent unbounded growth:
 
 ---
 
-## 7) Server design (self-host + hosted)
+## 7) Server design (self-host)
 
 ### 7.1 Identity / auth
 
 Self-host default:
 - single-user server
 - authenticate with a long random **Sync Token** (header / WS handshake)
-
-Hosted tier:
-- account only for billing + device management
-- still use E2EE so server cannot read data
+- intended for a trusted machine or trusted personal VPS
+- use TLS when exposed beyond localhost/development
 
 ### 7.2 Storage model
 
-Support both modes:
-
-**Non‑E2EE (trusted self-host):**
-- server can store plaintext updates and compute snapshots + optional server-side indexes
-
-**E2EE (hosted + optional self-host):**
-- server stores only ciphertext blobs:
-  - `encryptedUpdate`
-  - `encryptedSnapshot`
-  - metadata: sizes, timestamps, seq numbers (minimal)
+Trusted self-host:
+- server stores Yjs updates/checkpoints in a local data directory
+- server can compute state-vector diffs and checkpoints because it is allowed to read Yjs doc state
+- optional SQLite/Postgres can be added for more durable/update-log based persistence
+- server-side indexes are allowed only if they serve a real measured need
 
 ### 7.3 Minimal API surface
 
@@ -287,7 +285,7 @@ Support both modes:
   - auth
   - subscribe to workspace(s)
   - publish update blobs
-- `GET /visits?workspaceId=...&cursor=...` (optional; in E2EE returns encrypted blobs)
+- `GET /visits?workspaceId=...&cursor=...` (optional; only if history is split from Yjs docs later)
 - `POST /checkpoint` (client tells server it uploaded a snapshot and older updates can be dropped)
 
 ### 7.4 Docker deliverable
@@ -295,7 +293,8 @@ Support both modes:
 Provide:
 - single-container “SQLite + WS + HTTP”
 - optional compose with Postgres
-- TLS via Nginx
+- documented TLS reverse-proxy setup via Caddy, Nginx, or Traefik
+- backup/restore docs for the server data directory
 
 ---
 
@@ -304,7 +303,7 @@ Provide:
 ### Phase 0 — Project setup (1 week)
 
 - Monorepo (`apps/extension`, `apps/server`, `packages/shared`)
-- Decide license(s) and threat model (what "privacy" means for self-host vs hosted)
+- Decide license(s) and v1 threat model (trusted self-host server; transport encryption; no hosted/zero-knowledge claims)
 
 **Exit criteria:** builds locally; extension loads unpacked; server runs locally.
 
@@ -431,6 +430,8 @@ This phase should prioritize **correctness and MV3 reliability first**, then the
 
 #### Phase 4C — High-leverage client + server performance (should-do)
 
+Status note: Phase 4C Steps 1-2 are already implemented enough to use as the baseline. Future 4C work should start at Step 3 and preserve the measured wins from Step 2.
+
 - Step 1: Add targeted profiling around the current hot paths
   - Measure a few representative flows first:
     - small linked-window edit (1 tab changed)
@@ -456,64 +457,123 @@ This phase should prioritize **correctness and MV3 reliability first**, then the
   - Acceptance target: reconcile cost should scale mostly with “changed tabs”, not “total tabs in window”.
 
 - Step 3: Stop over-rematerializing workspace state
-  - Identify which Yjs updates currently trigger full-workspace rematerialization.
-  - Add a coalescing layer so a burst of updates yields at most one materialize pass per workspace tick.
+  - Current-state note: the materializer already has short-delay root/workspace coalescing, so this step should not stop at adding another timer. The remaining problem is fanout + full rewrites:
+    - root materialization can rematerialize every workspace
+    - workspace materialization rebuilds all groups/tabs in the workspace
+    - updates that arrive while a materialize pass is running can schedule another overlapping pass, which is a correctness risk as well as a performance risk
+  - Identify which Yjs updates currently trigger full-workspace rematerialization:
+    - root doc workspace metadata/list changes
+    - owner activation / settle passes
+    - workspace doc group changes
+    - workspace doc tab entry changes
+    - workspace doc group-order/tab-order changes
+  - Strengthen coalescing into serialization:
+    - at most one root materializer pass running at a time
+    - at most one workspace materializer pass running per workspace at a time
+    - track per-scope materializer state: `running`, `dirty`, `queuedCause`, and a monotonically increasing generation/version
+    - if updates arrive while a pass is running, mark that scope dirty and run one follow-up pass after the current pass finishes
+    - a materializer pass should either write only if still current or rerun after detecting newer dirty state
+    - preserve the highest-priority merged update cause so remote/explicit writes still apply to linked windows when needed
+  - Reduce root fanout:
+    - root metadata-only changes should update `workspaces` only
+    - root workspace membership changes should add/remove workspace listeners and only materialize added/removed/explicitly dirty workspace docs
+    - separate root workspace-row materialization from workspace-doc materialization
+    - workspace materialization should be scheduled for added docs, deleted-doc cleanup, owner activation/full safety net, or explicit dirty workspace causes
+    - owner activation can keep a conservative full materialize, but should be clearly tagged and measured separately
   - Split materialization by entity scope where practical:
     - workspace metadata
     - group list/order
     - tabs within one group
     - history/search-derived data
-  - Preferred end state: make `materializeWorkspaceOnce()` incremental instead of full-workspace every time.
-  - Acceptable intermediate state: full rematerialization still exists, but is batched/coalesced enough that bursts do not thrash Dexie/UI.
+  - Make workspace materialization row-incremental where practical:
+    - group metadata changes write only changed group rows
+    - tab metadata changes write only changed tab rows
+    - tab order changes write only affected tab `position` rows for that group
+    - group deletion still cleans related tabs/mappings/sessions in one deliberate cleanup path
+  - Keep a full-workspace materialization path as a safety net for startup/bootstrap, owner activation, detected drift, and tests.
+  - Narrow DB invalidation to match the changed scope so unrelated hooks/components do not re-run on every materialized change.
+  - Preferred end state: `materializeWorkspaceOnce()` becomes either incremental or a wrapper that dispatches to scoped materializers, with full rematerialization reserved for safety-net cases.
+  - Acceptable intermediate state:
+    - full rematerialization still exists
+    - materializer runs are serialized per scope
+    - root fanout is reduced
+    - bursts do not create overlapping Dexie writes or repeated UI/apply churn
+  - Acceptance targets:
+    - one-tab metadata edit writes O(1) tab rows and does not rewrite all tabs in the workspace
+    - one-group order/edit does not rematerialize unrelated workspaces
+    - a burst of updates yields at most one running pass plus one follow-up pass per affected workspace
+    - no two Dexie write transactions for the same materializer scope overlap
+    - diagnostics expose materializer pass count, rows written/deleted, desired rows scanned, and whether the pass was full or incremental
 
 - Step 4: Deduplicate browser apply scheduling
+  - Treat this as a correctness follow-up to Step 3, not just polish: redundant apply passes can feed back into reconcile and make live mirror mode feel unsafe.
   - Trace every path that can schedule an “apply” pass:
     - runtime messaging
     - `BroadcastChannel`
     - local materializer invalidation
     - startup/reconnect hooks
-  - Introduce one per-workspace/per-group scheduler or token so the same logical change only queues one apply pass.
-  - Make repeated schedule requests collapse into the already-pending apply.
-  - Acceptance target: one logical state change results in at most one apply execution unless new state arrives mid-run.
+  - Introduce one per-window/per-group scheduler or token so the same logical change only queues one apply pass.
+  - Make repeated schedule requests collapse into the already-pending apply, using latest-wins semantics when new state arrives mid-run.
+  - Runtime message plus `BroadcastChannel` notifications for the same materialization must collapse to one apply request per linked window/group.
+  - Acceptance target: one logical state change results in at most one apply execution per linked window unless new state arrives mid-run.
 
 - Step 5: Optimize browser tab apply matching and execution
-  - Replace repeated O(n²) URL matching with prebuilt lookup maps where needed.
+  - Verify `planWindowApply` and related matching remain linear; do not spend time replacing URL matching that is already map-based unless profiling shows a regression.
   - Reduce broad `tabs.query()` usage:
     - use narrower queries when window/group scope is already known
-    - avoid repeated full-browser scans inside one apply pass
+    - avoid repeated window scans inside one apply pass
+    - cache the refreshed window tab list after create/remove steps when safe
   - Batch operations where browser APIs allow it:
     - moves
     - creates
     - removals/cleanup
+  - Reduce sequential browser API loops where they are not required for correctness.
   - Add “tab storm” protection for large restores/opens:
     - batch creates
-    - optionally open in chunks / gradually
+    - open in chunks / gradually for large groups
     - prefer discarded/lazy-open behavior where browser support is good enough
-  - Acceptance target: large restores should avoid runaway API churn and remain responsive.
+    - keep the pinned dashboard/control tab stable during large apply passes
+  - Acceptance target: large restores should avoid runaway API churn, keep the browser responsive, and converge without repeated full apply passes.
 
 - Step 6: Fix Dexie hot paths revealed by profiling
   - Find hot-path `Table.filter` and `.sortBy("position")` calls in sync/materializer/UI flows.
   - Replace only the expensive ones with indexed queries first.
-  - Likely indexes to add:
+  - Likely indexes/query changes to add:
     - `[workspaceId+position]`
     - `[groupId+position]`
+    - `[workspaceId+lastSeenAt]`
     - compound indexes used by common stats/list views
+    - batched workspace stats queries instead of per-workspace/per-group N+1 count fanout
   - Re-check write costs after each index addition so index maintenance does not outweigh the gain.
   - Move history-retention pruning off the critical write path.
+  - Acceptance target: common dashboard views and materializer paths use indexed/batched reads for the measured hot spots.
 
 - Step 7: Reduce UI/query churn
   - Identify N+1 stats/count queries in workspace/group views.
   - Cache or precompute counts during materialization where that reduces repeated reads.
   - Otherwise switch to batched/indexed queries instead of per-entity fan-out.
-  - Scope invalidation more narrowly so unrelated hooks/components do not re-run on every change.
+  - Replace the global invalidation tick with scoped subscriptions or message filtering so unrelated hooks/components do not re-run on every change.
+  - Keep Dexie live queries as the main UI read model, but make invalidation messages carry enough scope to avoid broad rerenders:
+    - root/workspace/group/tab/history/settings
+    - affected workspace id
+    - affected group id where known
   - Acceptance target: editing one group should not cause broad workspace-wide query churn unless the view truly depends on it.
 
 - Step 8: Improve server-side write/bootstrap efficiency
-  - Verify how often the server rewrites full doc state vs appending incremental updates.
-  - Shift toward incremental update persistence plus periodic checkpoints.
+  - Current-state note: bootstrap already supports state-vector diff responses, but active-doc bootstrap can still encode the full doc before diffing, and persistence rewrites full encoded doc state after debounce/finalize.
+  - Split server work into two measured tasks:
+    - hot-path persistence: avoid full-doc rewrites for every debounce by maintaining an append-only update log plus periodic merged checkpoints
+    - hot-path bootstrap: serve diffs from stored merged updates/checkpoints where possible, and avoid re-encoding active docs on every bootstrap when possible
+  - Use Yjs update primitives deliberately:
+    - append raw incremental updates for durability
+    - periodically compact with merged updates/checkpoints
+    - use state vectors/diff updates for catch-up
+  - Define compaction safety rules before deleting old updates:
+    - checkpoint is durably written
+    - clients can still bootstrap from the checkpoint plus retained updates
+    - crash during compaction cannot lose the newest acknowledged update
   - Add payload compression only where measurements show a material win.
-  - Optimize bootstrap/catch-up to use Yjs state vectors / diff-based responses so clients receive only missing state.
-  - Acceptance target: reconnect/bootstrap cost should grow with missing state, not total workspace size.
+  - Acceptance target: reconnect/bootstrap and persist cost should grow with missing/new state, not total workspace size.
 
 - Step 9: Lock in regression coverage for the wins
   - Add stress scenarios that exercise:
@@ -522,42 +582,111 @@ This phase should prioritize **correctness and MV3 reliability first**, then the
     - large restore/open flows
     - reconnect/bootstrap with partially up-to-date clients
   - Keep the Phase 4B instrumentation available so Phase 4C changes can be compared before/after.
-  - Promote the most useful measurements into perf assertions or benchmark scripts where stable enough.
+  - Promote the most useful measurements into perf assertions or benchmark scripts where stable enough:
+    - materializer pass count per logical edit
+    - materializer rows written/deleted per logical edit
+    - max apply passes per remote change
+    - reconnect/bootstrap visible latency
+    - local reconcile p95 latency
+    - server bytes encoded/written per logical edit
+    - search/history query latency once Phase 5 lands
 
 #### Phase 4D — Scaling work (defer unless measurement says it matters)
 
-- Connect only to active workspaces (for example: selected workspace + workspaces with linked windows); keep inactive workspaces local-only until needed.
-- Lazy-load/unload workspace docs and WebSocket providers so inactive workspaces do not consume memory/connections forever.
-- Add doc compaction/checkpoint strategy if long-lived docs grow too large.
-- Consider WebSocket multiplexing only if “one socket per workspace doc” becomes a measured bottleneck.
-- Make reconcile increasingly incremental / event-driven, while keeping a periodic full resync as the safety net.
+- Keep this phase explicitly measurement-gated. Do not add distributed-systems complexity until Phase 4C baselines show a real bottleneck.
+- Client scaling:
+  - Connect only to active workspaces (for example: selected workspace + workspaces with linked windows); keep inactive workspaces local-only until needed.
+  - Lazy-load/unload workspace docs and WebSocket providers so inactive workspaces do not consume memory/connections forever.
+  - Add doc compaction/checkpoint strategy if long-lived docs grow too large.
+  - Consider WebSocket multiplexing only if “one socket per workspace doc” becomes a measured bottleneck.
+  - Make reconcile increasingly incremental / event-driven, while keeping a periodic full resync as the safety net.
+- Server scaling:
+  - Treat the current single-process file-backed server as the v1 self-host baseline, not as horizontally scalable infrastructure.
+  - Horizontal scaling requires an explicit design for shared persistence/locking, room ownership or sticky routing, cross-instance fanout/pubsub, and tests proving two server instances converge.
+  - SQLite is acceptable for single-host self-host mode if locking/checkpoint behavior is tested; Postgres or another shared backend is needed before claiming multi-instance support.
+  - Add operational limits and diagnostics for active docs, connections, update-log size, checkpoint age, and bootstrap payload size.
 
 **Exit criteria:** no silent data loss on disconnect/restart; no self-reinforcing sync loops; startup/wake resync is reliable; linked windows converge predictably; repeatable stress tests exist for multi-profile sync and large workspaces; phase 4C decisions are justified by measurements; heavy use (hundreds of tabs) remains acceptable; performance work scales mostly with changes, not total tab count.
 
-### Phase 5 — Search + history UX (2–3 weeks)
+### Phase 5 — Search + history UX upgrade (2–3 weeks)
 
-- Client-side search index (open + saved + per-workspace history) with persisted FlexSearch index
-- Workspace History view (browser-style): filter/search, open results into current/new group
-- History retention settings (default 30 days) + compaction UX
+- Current-state note: basic local workspace history and substring search already exist. This phase upgrades them into the intended v1 search/history system.
+- Decide and implement the synced history boundary:
+  - v1 requirement is synced per-workspace browser-style history
+  - use per-workspace Yjs data with per-device visit counts/timestamps to avoid concurrent increment loss
+  - materialize synced history into Dexie for UI and search
+  - make any local-only history/snapshot exceptions explicit in the UI and docs
+- Add a persisted search index for open tabs + saved tabs + per-workspace history:
+  - index schema/version
+  - background/backfill build
+  - incremental updates from materializer/history writes
+  - corruption detection and rebuild path
+  - local-only index storage, never a second canonical store
+- Search UX:
+  - ranked unified search across open, saved, and history results
+  - workspace, group, and global scopes
+  - keyboard-first command palette behavior where useful
+  - actions to open results in current window, new group, or workspace
+- Privacy/retention controls:
+  - clear history by workspace/domain/date range
+  - pause or disable history capture
+  - exclude private/incognito windows by default
+  - move retention pruning to a scheduled/background job instead of the critical visit-write path
+- Performance targets:
+  - test with 10k-50k history rows, not only “30 days”
+  - search should stay responsive during index rebuild
+  - retention pruning should not block live tab reconciliation
 
-**Exit criteria:** search is fast across 30 days; retention works; restore-from-snapshot is predictable.
+**Exit criteria:** synced history converges across two profiles; search is fast across realistic saved/history data; retention/delete controls work; restore-from-snapshot remains predictable.
 
-### Phase 6 — E2EE + hosted tier hooks (3–5 weeks)
+### Phase 6 — Secure self-host hardening + backups (2–3 weeks)
 
-- Sync Key / passphrase setup + device pairing flow
-- Encrypt updates + snapshots; server stores ciphertext only
-- Export/import encrypted backup
-- Hosted tier skeleton (accounts only for billing/device list)
+- Clarify the v1 security model:
+  - the self-host server is trusted and can read synced Yjs document state
+  - transport encryption protects data in transit, not from the server operator
+  - local extension data is stored in the browser profile; OS/profile disk encryption is recommended but outside app control
+  - avoid using “E2EE” or “zero-knowledge” language for v1 sync
+- Encrypted communication:
+  - support and document `https://` and `wss://` self-host URLs
+  - provide reverse-proxy examples for Caddy, Nginx, or Traefik
+  - allow `http://localhost` / `ws://localhost` for local development
+  - add settings validation/warnings when a non-local sync URL is not using TLS
+- Token and server hardening:
+  - generate and document high-entropy sync tokens
+  - support token rotation with a clear reconnect story for existing devices
+  - avoid logging tokens, URLs, or tab titles in server logs by default
+  - document firewall/reverse-proxy recommendations
+- Backup/export:
+  - document server data-dir backup and restore
+  - add optional encrypted client-side backup export/import for users who want a portable private archive
+  - include restore drills in manual/e2e test docs
+- Future-proofing:
+  - keep the sync protocol clean enough that hosted or client-side encrypted sync can be designed later
+  - do not build hosted account, billing, or zero-knowledge protocol paths in v1
 
-**Exit criteria:** server cannot read URLs/titles; second device can pair and sync; lost key means unrecoverable by design.
+**Exit criteria:** self-host sync works over `wss://`; insecure non-local sync is clearly warned; token rotation and backup/restore are documented and tested; no v1 docs claim zero-knowledge/E2EE sync.
 
 ### Phase 7 — Cross-browser + polish + release (2–4 weeks)
 
-- Firefox compatibility pass (notes UI uses tab-based fallback)
-- Onboarding, docs, telemetry-free diagnostics
-- Store packaging and review readiness
-- CI pipeline, formatting/linting, release automation
-- Docker packaging for server
+- Cross-browser compatibility:
+  - Chrome and Firefox builds from WXT are both first-class release targets
+  - audit manifest variants, background/service-worker behavior, alarms, storage APIs, tab APIs, pinned tabs, and host permission UX
+  - notes UI uses tab-based fallback on Firefox; do not assume Chromium Side Panel
+  - run smoke tests against real Chrome/Chromium and Firefox builds
+- Permissions/store review:
+  - review broad permissions such as `<all_urls>` and document why they are needed
+  - use optional permissions where feasible without harming the core UX
+  - privacy policy must clearly explain tab URL/title/history capture, local storage, trusted self-host sync, and transport encryption limits
+- Product polish:
+  - onboarding for local-only and self-host sync modes
+  - diagnostics export that remains telemetry-free by default
+  - clear reset/recovery flows for local data, sync settings, and corrupted indexes
+- Release engineering:
+  - CI pipeline, formatting/linting, typecheck, unit tests, e2e sync baseline smoke tests
+  - `wxt build`, `wxt build -b firefox`, zip outputs, install/load smoke checks
+  - release notes/changelog process
+  - Docker packaging for server, including data-dir persistence and backup/restore docs
+  - self-host docs for token setup, TLS/reverse proxy, storage location, backup, restore, upgrade, and logs
 
 **Exit criteria:** Chrome + Firefox builds; self-host docs complete; Docker image; CI passing; stable beta.
 
@@ -568,24 +697,66 @@ This phase should prioritize **correctness and MV3 reliability first**, then the
 - Use the server for signaling/bootstrap and treat peer connectivity as best-effort (NAT / firewall failures must fall back cleanly to the normal server path).
 - Keep provider composition simple: websocket/server sync remains always available; peer sync is an additional acceleration layer, not a separate mode users have to reason about.
 - Add observability for peer success/fallback rates before deciding whether the complexity is worth keeping long-term.
+- Prototype behind a feature flag only.
+- Do not use P2P as a shortcut around the self-host server's persistence/catch-up guarantees.
+- If future client-side encrypted sync exists, peer transport must use that same encrypted envelope; until then, keep P2P limited to trusted/self-host deployments.
+- Decide STUN/TURN policy and document any third-party metadata exposure.
+- Define kill criteria before shipping:
+  - low peer connection success rate
+  - small propagation-latency win over server sync
+  - excessive battery/network cost
+  - high maintenance/debugging burden
 
 **Exit criteria:** when peers can connect, updates often arrive faster; when they cannot, the product behaves exactly like the server-only architecture with no data-loss or recovery regression.
 
 ### Phase 9 — Benchmarking + performance regression suite (post‑MVP, ongoing)
 
-- Instrument + log core hot paths:
+- Turn Phase 4B/4C baselines into a productized regression suite rather than a duplicate planning bucket.
+- Provide a CI-friendly benchmark command with fixed seeded fixtures and machine-readable JSON output.
+- Keep checked-in baseline files or threshold definitions for stable scenarios; allow local exploratory runs to write artifacts separately.
+- Separate microbenchmarks from browser E2E scenarios:
   - Reconcile: time in `syncTabGroupFromWindow()`, tabs touched, Yjs transactions per reconcile.
   - Sync: Yjs update payload sizes and send frequency per user action (look for “many tiny updates”).
   - Materializer: duration + number of Dexie writes per Yjs update (esp. rows updated for small edits).
   - Apply: how often `syncWindowFromTabGroup()` runs and how often it’s a no-op.
+  - Search: index build/update time and query latency.
+  - Server: bootstrap diff size, persist bytes, checkpoint/compaction time.
 - Add repeatable “large workspace” scenarios (300–1000 tabs) via Playwright/manual scripts and record baselines.
 - Add performance budgets/alerts (simple thresholds) so regressions are caught early.
+- Run a browser matrix where feasible:
+  - Chrome/Chromium stable
+  - Chrome/Chromium beta or bundled Playwright Chromium for early warning
+  - Firefox stable for build/smoke and selected sync scenarios
 
 **Exit criteria:** a repeatable benchmark run exists, produces comparable numbers, and catches obvious regressions.
 
 ---
 
-## 10) Future: workspace notes + split view
+## 10) Future work
+
+### 10.1 Hosted sync service
+
+Hosted sync is deliberately out of scope for v1. Revisit only after the self-host product is reliable and the server operational model is understood.
+
+- Account system for billing/device management/support.
+- Hosted quotas, abuse controls, account deletion, export, and support tooling.
+- Hosted server operations: backups, migrations, monitoring, incident response, and retention policy.
+- Clear privacy wording: a trusted hosted server can read synced URLs/titles unless a later client-side encryption protocol is added.
+
+### 10.2 Client-side encrypted / zero-knowledge sync
+
+This is future work, not a v1 requirement. It should be designed as a separate protocol rather than bolted onto the current plaintext Yjs websocket server.
+
+- The current server applies Yjs updates and computes state-vector diffs, which requires readable Yjs update data.
+- A zero-knowledge server would need opaque encrypted update envelopes, encrypted checkpoints, and client-side decrypt/apply/bootstrap logic.
+- Design questions to settle later:
+  - encrypted envelope format and nonce/key management
+  - key derivation and device pairing
+  - key rotation and revocation limits
+  - metadata leakage from account ids, doc ids, timestamps, payload sizes, and IP addresses
+  - migration from trusted self-host plaintext sync to client-side encrypted sync
+
+### 10.3 Workspace notes + split view
 
 Ship v1 without notes; design now so it fits later:
 - Notes per workspace
@@ -600,6 +771,13 @@ Ship v1 without notes; design now so it fits later:
 - **MV3 background lifetime**: design for sleep/restart; don’t assume always-on sockets.
 - **Data bloat**: snapshot + checkpoint; retention settings.
 - **Store review/policy**: avoid “keepalive hacks”; justify any long-lived behavior with user value (pinned tab UX) and provide an option to disable realtime.
+- **Security wording drift**: v1 sync is trusted self-host with encrypted transport, not zero-knowledge/E2EE. Keep docs and UI precise.
+- **Transport security footguns**: users may expose `ws://`/`http://` sync over the internet. Warn in settings and document reverse-proxy TLS setup.
+- **Trusted-server privacy tradeoff**: the self-host server can read synced URLs/titles. Make that explicit so users choose their host accordingly.
+- **Search/history privacy expectations**: users need clear controls for pause, clear, retention, private-window exclusion, and export/delete behavior.
+- **Cross-browser divergence**: Firefox/Chrome MV3 behavior and permission UX differ; release gates must include real browser smoke tests.
+- **Server scaling overclaim**: file-backed single-process self-host is fine for v1, but multi-instance hosted/server scaling needs shared persistence, locking, and fanout design.
+- **P2P complexity**: keep peer sync feature-flagged and remove it if measured reliability/latency wins do not justify the support burden.
 
 ---
 
@@ -663,16 +841,6 @@ _A chronological record of implementation progress._
   - explicit local restore actions still propagate to linked windows
   - only remote/explicit materializations schedule linked-window auto-apply
 - Persisted critical background-worker coordination state in `storage.session` so wake/restart restores suppression windows, retry state, dashboard-tab cache, detach context, and pending reconcile/auto-update retries.
-- Verified with `pnpm typecheck`.
-
-### 2026-04-22 — Phase 4C step 3 workspace materializer batching
-
-- Reworked the Yjs workspace listeners so group metadata, tab entity changes, and per-group tab order changes now invalidate narrower materializer scopes instead of always forcing a full workspace rematerialization.
-- Added a per-workspace invalidation/coalescing plan so bursts of Yjs updates collapse into one scheduled materialize pass while preserving the highest-priority update cause.
-- Made workspace materialization incremental for tab data:
-  - full group rematerialization still handles workspace group list/order changes
-  - tab rematerialization can now target only the affected tab group(s)
-- Extended diagnostics to record which workspace scopes were rematerialized during each scheduled/run pass.
 - Verified with `pnpm typecheck`.
 
 

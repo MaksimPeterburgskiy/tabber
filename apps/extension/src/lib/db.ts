@@ -1124,12 +1124,13 @@ function createWorkspaceListenerState(workspaceId: string, wsDoc: Y.Doc): Worksp
     }
   };
 
-  const onGroupsUpdate = (_event: Y.YMapEvent<YTabGroupRecord>, transaction: Y.Transaction) => {
+  const onGroupsUpdate = (event: Y.YMapEvent<YTabGroupRecord>, transaction: Y.Transaction) => {
     scheduleMaterializeWorkspace(
       workspaceId,
       classifyTabberDocUpdateOrigin(transaction.origin),
       createWorkspaceMaterializeInvalidation({
         rematerializeGroups: true,
+        dirtyTabGroupIds: event.keysChanged,
       })
     );
   };

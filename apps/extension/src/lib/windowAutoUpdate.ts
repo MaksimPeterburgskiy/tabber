@@ -31,6 +31,10 @@ function isSyncableUrl(url: string | undefined): boolean {
   return true;
 }
 
+function hasNavigationUrl(url: string | undefined): url is string {
+  return typeof url === "string" && url.length > 0;
+}
+
 interface BestEffortTabMutationResult {
   attemptedCount: number;
   appliedCount: number;
@@ -199,6 +203,22 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     .filter((t) => t.id !== undefined && isSyncableUrl(getTabNavigationUrl(t)))
     .slice()
     .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  const desiredEntryIds = new Set(desiredEntries.map((entry) => entry.id));
+  const retainedMappedTabsWithoutUrl = initialTabs
+    .filter((tab) => {
+      if (tab.id === undefined) return false;
+      if (hasNavigationUrl(getTabNavigationUrl(tab))) return false;
+
+      return existingMappings.some(
+        (mapping) => mapping.browserTabId === tab.id && desiredEntryIds.has(mapping.tabEntryId)
+      );
+    })
+    .map((tab) => ({
+      browserTabId: tab.id!,
+      index: tab.index ?? Number.MAX_SAFE_INTEGER,
+      url: undefined,
+      pinned: tab.pinned ?? false,
+    }));
 
   const plan = planWindowApply({
     groupId,
@@ -210,9 +230,11 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     existingMappings,
     initialSyncableTabs: initialSyncableTabs.map((tab) => ({
       browserTabId: tab.id!,
+      index: tab.index ?? Number.MAX_SAFE_INTEGER,
       url: getTabNavigationUrl(tab),
       pinned: tab.pinned ?? false,
     })),
+    retainedMappedTabsWithoutUrl,
   });
 
   const assignedTabIdByEntryId = new Map(plan.assignedTabIdByEntryId);
@@ -317,7 +339,7 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
 
       const nextUpdate: { tabId: number; url?: string; pinned?: boolean } = { tabId };
       const currentUrl = getTabNavigationUrl(tab);
-      if (currentUrl && currentUrl !== entry.url) {
+      if (currentUrl !== entry.url) {
         nextUpdate.url = entry.url;
       }
       if (tab.pinned !== entry.pinned) {
@@ -410,8 +432,9 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     },
     () => browser.tabs.query({ windowId: browserWindowId })
   );
+  const assignedTabIds = new Set(assignedTabIdByEntryId.values());
   const pinnedNonSyncableCount = afterPinTabs.filter(
-    (t) => t.pinned && !isSyncableUrl(getTabNavigationUrl(t))
+    (t) => t.id !== undefined && t.pinned && !isSyncableUrl(getTabNavigationUrl(t)) && !assignedTabIds.has(t.id)
   ).length;
 
   const pinnedIds: number[] = [];

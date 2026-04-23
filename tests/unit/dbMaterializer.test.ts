@@ -20,8 +20,10 @@ import {
   setTabMapping,
   setWindowMapping,
   setYjsMaterializerActive,
+  updateWorkspace,
   waitForMaterializerIdleForTests,
 } from "../../apps/extension/src/lib/db";
+import { recordExtensionDiagnostic } from "../../apps/extension/src/lib/diagnostics";
 import { getWorkspaceDocHandle } from "../../apps/extension/src/lib/yjs";
 
 vi.mock("../../apps/extension/src/lib/diagnostics", () => ({
@@ -278,5 +280,80 @@ describe("db incremental materializer", () => {
     // that arrived before the group record was reintroduced.
     expect(order!.toArray()).toEqual(tabsBefore.map((tab) => tab.id));
     expect(yTabs.size).toBeGreaterThanOrEqual(tabsBefore.length);
+  });
+
+  it("materializes a one-tab metadata edit without rewriting the group", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "One Tab Edit",
+      groupCount: 1,
+      tabsPerGroup: 3,
+    });
+    const [groupId] = fixture.groupIds;
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const tabsBefore = await getTabEntriesForGroup(groupId);
+    const editedTab = tabsBefore[1];
+    const { yTabs } = await getWorkspaceTypes(fixture.workspaceId);
+    const editedTabDoc = yTabs.get(editedTab.id);
+    expect(editedTabDoc).toBeDefined();
+
+    vi.mocked(recordExtensionDiagnostic).mockClear();
+    const workspaceHandle = await getWorkspaceDocHandle(fixture.workspaceId);
+    workspaceHandle.doc.transact(() => {
+      yTabs.set(editedTab.id, {
+        ...editedTabDoc!,
+        title: "edited title",
+        updatedAt:
+          typeof editedTabDoc!.updatedAt === "number" ? editedTabDoc!.updatedAt + 1 : Date.now(),
+      });
+    });
+
+    await waitForMaterializerIdleForTests();
+
+    const tabsAfter = await getTabEntriesForGroup(groupId);
+    expect(tabsAfter.map((tab) => tab.id)).toEqual(tabsBefore.map((tab) => tab.id));
+    expect(tabsAfter[1]).toMatchObject({
+      id: editedTab.id,
+      title: "edited title",
+      position: 1,
+    });
+
+    const workspaceMaterializeCalls = vi
+      .mocked(recordExtensionDiagnostic)
+      .mock.calls.map(([event]) => event)
+      .filter((event) => event.operation === "materialize.workspace" && event.status === "success");
+    expect(workspaceMaterializeCalls).toHaveLength(1);
+    expect(workspaceMaterializeCalls[0].counts).toMatchObject({
+      rowsWritten: 1,
+      dirtyTabEntries: 1,
+      dirtyTabGroups: 0,
+      incrementalPass: 1,
+      fullPass: 0,
+    });
+  });
+
+  it("updates root workspace metadata without rematerializing workspace docs", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Root Metadata",
+      groupCount: 1,
+      tabsPerGroup: 1,
+    });
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    vi.mocked(recordExtensionDiagnostic).mockClear();
+    await updateWorkspace(fixture.workspaceId, { name: "Root Metadata Renamed" });
+    await waitForMaterializerIdleForTests();
+
+    const diagnosticEvents = vi.mocked(recordExtensionDiagnostic).mock.calls.map(([event]) => event);
+    expect(
+      diagnosticEvents.filter((event) => event.operation === "materialize.workspace" && event.status === "success")
+    ).toEqual([]);
+    expect(
+      diagnosticEvents.some((event) => event.operation === "materialize.root" && event.status === "success")
+    ).toBe(true);
   });
 });

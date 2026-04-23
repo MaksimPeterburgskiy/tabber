@@ -813,6 +813,14 @@ _A chronological record of implementation progress._
 **Shared (`packages/shared/`):**
 - Core entity types + sync envelope/change types + helpers (`generateId`, `now`, `urlToUrlId`).
 
+### 2026-04-23 — Phase 4C step 3 materializer serialization + incremental fanout
+
+- Strengthened root/workspace materializer scheduling into per-scope serialized state with `running`, dirty follow-up work, merged causes, generation counters, and pass counts.
+- Reduced root materialization fanout so workspace metadata updates refresh only `workspaces`, while membership changes attach/remove workspace listeners and schedule only affected workspace docs.
+- Added row-incremental tab metadata materialization via dirty tab-entry invalidation, keeping full workspace materialization as the startup/bootstrap safety path.
+- Expanded diagnostics with full/incremental pass flags, desired rows scanned, rows written/deleted, generation, and pass count.
+- Added regression coverage for one-tab metadata edits, root metadata updates without workspace rematerialization, group/order observer reattachment, late group records, and pending delete behavior.
+
 ### 2026-01-16 — Phase 3 basic sync (Yjs)
 
 **Server (`apps/server/`):**

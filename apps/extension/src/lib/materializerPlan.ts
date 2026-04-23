@@ -9,6 +9,7 @@ export interface WorkspaceMaterializeInvalidation {
   rematerializeGroups: boolean;
   rematerializeAllTabs: boolean;
   dirtyTabGroupIds: Set<string>;
+  dirtyTabEntryIds: Set<string>;
 }
 
 export function createWorkspaceMaterializeInvalidation(
@@ -16,12 +17,14 @@ export function createWorkspaceMaterializeInvalidation(
     rematerializeGroups: boolean;
     rematerializeAllTabs: boolean;
     dirtyTabGroupIds: Iterable<string>;
+    dirtyTabEntryIds: Iterable<string>;
   }>
 ): WorkspaceMaterializeInvalidation {
   return {
     rematerializeGroups: input?.rematerializeGroups ?? false,
     rematerializeAllTabs: input?.rematerializeAllTabs ?? false,
     dirtyTabGroupIds: new Set(input?.dirtyTabGroupIds ?? []),
+    dirtyTabEntryIds: new Set(input?.dirtyTabEntryIds ?? []),
   };
 }
 
@@ -38,6 +41,7 @@ export function mergeWorkspaceMaterializeInvalidation(
     rematerializeGroups: current.rematerializeGroups || next.rematerializeGroups,
     rematerializeAllTabs: current.rematerializeAllTabs || next.rematerializeAllTabs,
     dirtyTabGroupIds: [...current.dirtyTabGroupIds, ...next.dirtyTabGroupIds],
+    dirtyTabEntryIds: [...current.dirtyTabEntryIds, ...next.dirtyTabEntryIds],
   });
 }
 
@@ -48,18 +52,20 @@ export function hasWorkspaceMaterializeInvalidationWork(
   return (
     invalidation.rematerializeGroups ||
     invalidation.rematerializeAllTabs ||
-    invalidation.dirtyTabGroupIds.size > 0
+    invalidation.dirtyTabGroupIds.size > 0 ||
+    invalidation.dirtyTabEntryIds.size > 0
   );
 }
 
 export function describeWorkspaceMaterializeInvalidation(
   invalidation: WorkspaceMaterializeInvalidation | null | undefined
-): { rematerializeGroups: number; rematerializeAllTabs: number; dirtyTabGroups: number } {
+): { rematerializeGroups: number; rematerializeAllTabs: number; dirtyTabGroups: number; dirtyTabEntries: number } {
   if (!invalidation) {
     return {
       rematerializeGroups: 0,
       rematerializeAllTabs: 0,
       dirtyTabGroups: 0,
+      dirtyTabEntries: 0,
     };
   }
 
@@ -67,6 +73,7 @@ export function describeWorkspaceMaterializeInvalidation(
     rematerializeGroups: invalidation.rematerializeGroups ? 1 : 0,
     rematerializeAllTabs: invalidation.rematerializeAllTabs ? 1 : 0,
     dirtyTabGroups: invalidation.dirtyTabGroupIds.size,
+    dirtyTabEntries: invalidation.dirtyTabEntryIds.size,
   };
 }
 

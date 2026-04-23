@@ -50,10 +50,12 @@ describe("materializerPlan", () => {
       createWorkspaceMaterializeInvalidation({
         rematerializeGroups: true,
         dirtyTabGroupIds: ["group-a"],
+        dirtyTabEntryIds: ["tab-a"],
       }),
       createWorkspaceMaterializeInvalidation({
         rematerializeAllTabs: true,
         dirtyTabGroupIds: ["group-b", "group-a"],
+        dirtyTabEntryIds: ["tab-b", "tab-a"],
       })
     );
 
@@ -61,10 +63,12 @@ describe("materializerPlan", () => {
     expect(merged.rematerializeGroups).toBe(true);
     expect(merged.rematerializeAllTabs).toBe(true);
     expect(Array.from(merged.dirtyTabGroupIds).sort()).toEqual(["group-a", "group-b"]);
+    expect(Array.from(merged.dirtyTabEntryIds).sort()).toEqual(["tab-a", "tab-b"]);
     expect(describeWorkspaceMaterializeInvalidation(merged)).toEqual({
       rematerializeGroups: 1,
       rematerializeAllTabs: 1,
       dirtyTabGroups: 2,
+      dirtyTabEntries: 2,
     });
   });
 
@@ -76,6 +80,7 @@ describe("materializerPlan", () => {
       rematerializeGroups: 0,
       rematerializeAllTabs: 0,
       dirtyTabGroups: 0,
+      dirtyTabEntries: 0,
     });
   });
 });

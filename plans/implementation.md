@@ -665,5 +665,15 @@ _A chronological record of implementation progress._
 - Persisted critical background-worker coordination state in `storage.session` so wake/restart restores suppression windows, retry state, dashboard-tab cache, detach context, and pending reconcile/auto-update retries.
 - Verified with `pnpm typecheck`.
 
+### 2026-04-22 — Phase 4C step 3 workspace materializer batching
+
+- Reworked the Yjs workspace listeners so group metadata, tab entity changes, and per-group tab order changes now invalidate narrower materializer scopes instead of always forcing a full workspace rematerialization.
+- Added a per-workspace invalidation/coalescing plan so bursts of Yjs updates collapse into one scheduled materialize pass while preserving the highest-priority update cause.
+- Made workspace materialization incremental for tab data:
+  - full group rematerialization still handles workspace group list/order changes
+  - tab rematerialization can now target only the affected tab group(s)
+- Extended diagnostics to record which workspace scopes were rematerialized during each scheduled/run pass.
+- Verified with `pnpm typecheck`.
+
 
 _Add new entries above this line._

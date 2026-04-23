@@ -1,0 +1,236 @@
+import "fake-indexeddb/auto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as Y from "yjs";
+import {
+  TABBER_YJS_WORKSPACE_GROUP_TABS_MAP_KEY,
+  TABBER_YJS_WORKSPACE_TABS_MAP_KEY,
+} from "../../packages/shared/src/sync/yjs";
+import {
+  deleteTabGroup,
+  getMaterializerDebugState,
+  getSessionByBrowserWindowId,
+  getTabEntriesForGroup,
+  getTabGroup,
+  getTabMapping,
+  getWindowMapping,
+  resetExtensionLocalStateForTests,
+  seedWorkspaceFixtureForTests,
+  setSessionLinkedGroup,
+  setTabMapping,
+  setWindowMapping,
+  setYjsMaterializerActive,
+  waitForMaterializerIdleForTests,
+} from "../../apps/extension/src/lib/db";
+import { getWorkspaceDocHandle } from "../../apps/extension/src/lib/yjs";
+
+vi.mock("../../apps/extension/src/lib/diagnostics", () => ({
+  profileExtensionDiagnosticStep: async <T>(_event: unknown, run: () => Promise<T>) => run(),
+  recordExtensionDiagnostic: vi.fn(async () => undefined),
+}));
+
+function createMockBrowser() {
+  const storage = new Map<string, unknown>();
+  const area = {
+    get: vi.fn(async (key?: string | string[] | Record<string, unknown>) => {
+      if (typeof key === "string") {
+        return storage.has(key) ? { [key]: storage.get(key) } : {};
+      }
+      if (Array.isArray(key)) {
+        return Object.fromEntries(key.filter((entry) => storage.has(entry)).map((entry) => [entry, storage.get(entry)]));
+      }
+      if (key && typeof key === "object") {
+        return Object.fromEntries(
+          Object.keys(key).map((entry) => [entry, storage.has(entry) ? storage.get(entry) : key[entry]])
+        );
+      }
+      return Object.fromEntries(storage.entries());
+    }),
+    set: vi.fn(async (value: Record<string, unknown>) => {
+      for (const [key, entry] of Object.entries(value)) {
+        storage.set(key, entry);
+      }
+    }),
+    remove: vi.fn(async (key: string | string[]) => {
+      for (const entry of Array.isArray(key) ? key : [key]) {
+        storage.delete(entry);
+      }
+    }),
+  };
+
+  return {
+    runtime: {
+      getURL: vi.fn((path = "") => `chrome-extension://tabber/${path}`),
+      sendMessage: vi.fn(async () => undefined),
+    },
+    storage: {
+      local: area,
+      session: area,
+    },
+  };
+}
+
+function getWorkspaceTypes(workspaceId: string): Promise<{
+  yTabs: Y.Map<Record<string, unknown>>;
+  yGroupTabsMap: Y.Map<Y.Array<string>>;
+}> {
+  return getWorkspaceDocHandle(workspaceId).then((ws) => ({
+    yTabs: ws.doc.getMap<Record<string, unknown>>(TABBER_YJS_WORKSPACE_TABS_MAP_KEY),
+    yGroupTabsMap: ws.doc.getMap<Y.Array<string>>(TABBER_YJS_WORKSPACE_GROUP_TABS_MAP_KEY),
+  }));
+}
+
+describe("db incremental materializer", () => {
+  beforeEach(async () => {
+    (globalThis as typeof globalThis & { browser?: ReturnType<typeof createMockBrowser> }).browser =
+      createMockBrowser();
+    await resetExtensionLocalStateForTests();
+  });
+
+  afterEach(async () => {
+    await resetExtensionLocalStateForTests();
+    delete (globalThis as typeof globalThis & { browser?: ReturnType<typeof createMockBrowser> }).browser;
+    vi.restoreAllMocks();
+  });
+
+  it("materializes a tab move across groups when the tab and order arrays change in one transaction", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Incremental Move",
+      groupCount: 2,
+      tabsPerGroup: 2,
+    });
+    const [sourceGroupId, destinationGroupId] = fixture.groupIds;
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const sourceTabsBefore = await getTabEntriesForGroup(sourceGroupId);
+    const destinationTabsBefore = await getTabEntriesForGroup(destinationGroupId);
+    const movingTab = sourceTabsBefore[0];
+    const { yTabs, yGroupTabsMap } = await getWorkspaceTypes(fixture.workspaceId);
+    const sourceOrder = yGroupTabsMap.get(sourceGroupId);
+    const destinationOrder = yGroupTabsMap.get(destinationGroupId);
+
+    expect(sourceOrder).toBeDefined();
+    expect(destinationOrder).toBeDefined();
+
+    const movingTabDoc = yTabs.get(movingTab.id);
+    expect(movingTabDoc).toBeDefined();
+
+    const sourceIndex = sourceOrder!.toArray().indexOf(movingTab.id);
+    expect(sourceIndex).toBeGreaterThanOrEqual(0);
+
+    const updatedAt =
+      typeof movingTabDoc!.updatedAt === "number" ? movingTabDoc!.updatedAt + 1 : Date.now();
+
+    const workspaceHandle = await getWorkspaceDocHandle(fixture.workspaceId);
+    workspaceHandle.doc.transact(() => {
+      sourceOrder!.delete(sourceIndex, 1);
+      destinationOrder!.insert(1, [movingTab.id]);
+      yTabs.set(movingTab.id, {
+        ...movingTabDoc!,
+        groupId: destinationGroupId,
+        updatedAt,
+      });
+    });
+
+    await waitForMaterializerIdleForTests();
+
+    const sourceTabsAfter = await getTabEntriesForGroup(sourceGroupId);
+    const destinationTabsAfter = await getTabEntriesForGroup(destinationGroupId);
+
+    expect(sourceTabsAfter.map((tab) => tab.id)).toEqual(sourceTabsBefore.slice(1).map((tab) => tab.id));
+    expect(destinationTabsAfter.map((tab) => tab.id)).toEqual([
+      destinationTabsBefore[0].id,
+      movingTab.id,
+      destinationTabsBefore[1].id,
+    ]);
+    expect(destinationTabsAfter[1]).toMatchObject({
+      id: movingTab.id,
+      groupId: destinationGroupId,
+      position: 1,
+    });
+  });
+
+  it("does not resurrect deleted groups when a workspace materialize timer is already pending", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Pending Delete",
+      groupCount: 1,
+      tabsPerGroup: 2,
+    });
+    const [groupId] = fixture.groupIds;
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const tabsBefore = await getTabEntriesForGroup(groupId);
+    const trackedTab = tabsBefore[0];
+
+    await setWindowMapping(groupId, 77, true);
+    await setSessionLinkedGroup(77, groupId);
+    await setTabMapping(trackedTab.id, 501, groupId);
+
+    const { yTabs } = await getWorkspaceTypes(fixture.workspaceId);
+    const trackedTabDoc = yTabs.get(trackedTab.id);
+    expect(trackedTabDoc).toBeDefined();
+
+    const workspaceHandle = await getWorkspaceDocHandle(fixture.workspaceId);
+    workspaceHandle.doc.transact(() => {
+      yTabs.set(trackedTab.id, {
+        ...trackedTabDoc!,
+        title: "queued-before-delete",
+        updatedAt:
+          typeof trackedTabDoc!.updatedAt === "number" ? trackedTabDoc!.updatedAt + 1 : Date.now(),
+      });
+    });
+
+    expect(getMaterializerDebugState().pendingWorkspaceIds).toContain(fixture.workspaceId);
+
+    await deleteTabGroup(groupId);
+    await waitForMaterializerIdleForTests();
+
+    expect(await getTabGroup(groupId)).toBeUndefined();
+    expect(await getTabEntriesForGroup(groupId)).toEqual([]);
+    expect(await getWindowMapping(groupId)).toBeUndefined();
+    expect(await getTabMapping(trackedTab.id)).toBeUndefined();
+    expect((await getSessionByBrowserWindowId(77))?.linkedGroupId).toBeUndefined();
+  });
+
+  it("re-attaches observers when a groupTabs array is replaced", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Replace Order Array",
+      groupCount: 1,
+      tabsPerGroup: 3,
+    });
+    const [groupId] = fixture.groupIds;
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const tabsBefore = await getTabEntriesForGroup(groupId);
+    const originalOrder = tabsBefore.map((tab) => tab.id);
+    const replacementOrder = [originalOrder[2], originalOrder[0], originalOrder[1]];
+    const { yGroupTabsMap } = await getWorkspaceTypes(fixture.workspaceId);
+    const replacement = new Y.Array<string>();
+    replacement.insert(0, replacementOrder);
+
+    const workspaceHandle = await getWorkspaceDocHandle(fixture.workspaceId);
+    workspaceHandle.doc.transact(() => {
+      yGroupTabsMap.set(groupId, replacement);
+    });
+
+    await waitForMaterializerIdleForTests();
+    expect((await getTabEntriesForGroup(groupId)).map((tab) => tab.id)).toEqual(replacementOrder);
+
+    workspaceHandle.doc.transact(() => {
+      replacement.delete(0, 1);
+      replacement.insert(2, [replacementOrder[0]]);
+    });
+
+    await waitForMaterializerIdleForTests();
+    expect((await getTabEntriesForGroup(groupId)).map((tab) => tab.id)).toEqual([
+      replacementOrder[1],
+      replacementOrder[2],
+      replacementOrder[0],
+    ]);
+  });
+});

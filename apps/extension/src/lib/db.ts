@@ -27,7 +27,16 @@ import {
 import type { TabberDocUpdateCause } from "./yjs";
 import { broadcastDbInvalidated } from "./dbBroadcast";
 import { profileExtensionDiagnosticStep, recordExtensionDiagnostic } from "./diagnostics";
-import { diffWorkspaceListenerIds, mergeMaterializerCause, DEFAULT_UPDATE_CAUSE } from "./materializerPlan";
+import {
+  createWorkspaceMaterializeInvalidation,
+  describeWorkspaceMaterializeInvalidation,
+  diffWorkspaceListenerIds,
+  hasWorkspaceMaterializeInvalidationWork,
+  mergeMaterializerCause,
+  mergeWorkspaceMaterializeInvalidation,
+  DEFAULT_UPDATE_CAUSE,
+  type WorkspaceMaterializeInvalidation,
+} from "./materializerPlan";
 import { getTabNavigationUrl } from "./browserTabs";
 import {
   applyReconcileOrderMutationsForTarget,
@@ -417,6 +426,7 @@ let materializerSettleTimer: number | undefined;
 let pendingRootCause: TabberDocUpdateCause | null = null;
 const workspaceMaterializeTimers = new Map<string, number>();
 const pendingWorkspaceCauses = new Map<string, TabberDocUpdateCause>();
+const pendingWorkspaceInvalidations = new Map<string, WorkspaceMaterializeInvalidation>();
 let rootMaterializeRunningCount = 0;
 const workspaceMaterializeRunningCounts = new Map<string, number>();
 let workspaceListenerSyncRunningCount = 0;
@@ -433,7 +443,11 @@ function decrementWorkspaceMaterializeRunning(workspaceId: string): void {
   }
   workspaceMaterializeRunningCounts.set(workspaceId, current - 1);
 }
-const workspaceListenerCleanup = new Map<string, () => void>();
+type WorkspaceListenerState = {
+  cleanup: () => void;
+};
+
+const workspaceListenerCleanup = new Map<string, WorkspaceListenerState>();
 let rootListenerCleanup: (() => void) | null = null;
 const groupWorkspaceCache = new Map<string, string>();
 
@@ -706,60 +720,60 @@ async function cleanupLocalStateForDeletedGroups(groupIds: string[]): Promise<vo
   });
 }
 
+function uniqueIds(values: Iterable<string>): string[] {
+  return Array.from(new Set(values));
+}
+
+function buildDesiredTabEntriesForGroups(params: {
+  yTabs: Y.Map<YTabEntryRecord>;
+  yGroupTabsMap: Y.Map<Y.Array<string>>;
+  groupIds: Iterable<string>;
+}): TabEntry[] {
+  const desiredTabs: TabEntry[] = [];
+
+  for (const groupId of uniqueIds(params.groupIds)) {
+    const orderArr = params.yGroupTabsMap.get(groupId);
+    const order = orderArr ? orderArr.toArray() : [];
+    for (let i = 0; i < order.length; i += 1) {
+      const tabId = order[i];
+      const tab = params.yTabs.get(tabId);
+      if (!tab) continue;
+      desiredTabs.push({
+        id: tab.id,
+        groupId: tab.groupId,
+        url: tab.url,
+        title: tab.title,
+        favicon: tab.favicon,
+        pinned: tab.pinned ?? false,
+        position: i,
+        createdAt: tab.createdAt,
+        updatedAt: tab.updatedAt,
+      });
+    }
+  }
+
+  return desiredTabs;
+}
+
 async function materializeWorkspaceOnce(
   workspaceId: string,
-  cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE
+  cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE,
+  invalidation: WorkspaceMaterializeInvalidation = createWorkspaceMaterializeInvalidation({
+    rematerializeGroups: true,
+    rematerializeAllTabs: true,
+  })
 ): Promise<void> {
   incrementWorkspaceMaterializeRunning(workspaceId);
   try {
+    if (!hasWorkspaceMaterializeInvalidationWork(invalidation)) {
+      return;
+    }
+
     const startedAt = highResNowMs();
     const ws = await getWorkspaceDocHandle(workspaceId);
     const yGroups = getWorkspaceGroupsMap(ws.doc);
     const yTabs = getWorkspaceTabsMap(ws.doc);
     const yGroupTabsMap = getWorkspaceGroupTabsMap(ws.doc);
-
-    const desiredGroups: TabGroupRecord[] = [];
-    for (const value of yGroups.values()) {
-      desiredGroups.push({
-        id: value.id,
-        workspaceId: value.workspaceId,
-        name: value.name,
-        color: value.color,
-        collapsed: value.collapsed ?? false,
-        autoUpdate: value.autoUpdate ?? true,
-        position: 0, // filled below
-        createdAt: value.createdAt,
-        updatedAt: value.updatedAt,
-      });
-    }
-
-    // Refresh group->workspace cache for this workspace.
-    for (const group of desiredGroups) groupWorkspaceCache.set(group.id, workspaceId);
-
-    desiredGroups.sort((a, b) => a.createdAt - b.createdAt);
-    for (let i = 0; i < desiredGroups.length; i++) desiredGroups[i].position = i;
-
-    const desiredTabs: TabEntry[] = [];
-    for (const group of desiredGroups) {
-      const orderArr = yGroupTabsMap.get(group.id);
-      const order = orderArr ? orderArr.toArray() : [];
-      for (let i = 0; i < order.length; i++) {
-        const tabId = order[i];
-        const tab = yTabs.get(tabId);
-        if (!tab) continue;
-        desiredTabs.push({
-          id: tab.id,
-          groupId: tab.groupId,
-          url: tab.url,
-          title: tab.title,
-          favicon: tab.favicon,
-          pinned: tab.pinned ?? false,
-          position: i,
-          createdAt: tab.createdAt,
-          updatedAt: tab.updatedAt,
-        });
-      }
-    }
 
     let deletedGroupIds: string[] = [];
     let rowsWritten = 0;
@@ -770,47 +784,94 @@ async function materializeWorkspaceOnce(
     let existingTabIdsCount = 0;
     let transactionMs = 0;
     let cleanupMs = 0;
+    let desiredGroupCount = 0;
+    let desiredTabCount = 0;
+    let materializedGroupCount = 0;
+    let materializedTabGroupCount = 0;
+    let materializedTabCount = 0;
+
+    const orderedGroups = Array.from(yGroups.values()).sort((a, b) => a.createdAt - b.createdAt);
+    const groupPositionById = new Map<string, number>();
+    for (let i = 0; i < orderedGroups.length; i += 1) {
+      groupPositionById.set(orderedGroups[i].id, i);
+    }
+
+    const desiredGroupIds = new Set(orderedGroups.map((group) => group.id));
+    const targetTabGroupIds = invalidation.rematerializeAllTabs
+      ? orderedGroups.map((group) => group.id)
+      : uniqueIds(invalidation.dirtyTabGroupIds);
+
+    desiredGroupCount = orderedGroups.length;
+    desiredTabCount = targetTabGroupIds.reduce((count, groupId) => {
+      const orderArr = yGroupTabsMap.get(groupId);
+      return count + (orderArr ? orderArr.length : 0);
+    }, 0);
+
     const transactionStartedAt = highResNowMs();
     await db.transaction("rw", db.tabGroups, db.tabEntries, async () => {
-      const existingGroupIdsStartedAt = highResNowMs();
-      const existingGroupIds = new Set<string>(
-        (await db.tabGroups.where("workspaceId").equals(workspaceId).primaryKeys()) as string[]
-      );
-      existingGroupIdsQueryMs = highResNowMs() - existingGroupIdsStartedAt;
-      existingGroupIdsCount = existingGroupIds.size;
-      const desiredGroupIds = new Set(desiredGroups.map((g) => g.id));
+      if (invalidation.rematerializeGroups) {
+        const desiredGroups = orderedGroups.map((value) => ({
+          id: value.id,
+          workspaceId: value.workspaceId,
+          name: value.name,
+          color: value.color,
+          collapsed: value.collapsed ?? false,
+          autoUpdate: value.autoUpdate ?? true,
+          position: groupPositionById.get(value.id) ?? 0,
+          createdAt: value.createdAt,
+          updatedAt: value.updatedAt,
+        }));
 
-      if (desiredGroups.length > 0) {
-        await db.tabGroups.bulkPut(desiredGroups);
-        rowsWritten += desiredGroups.length;
+        // Refresh group->workspace cache for this workspace.
+        for (const group of desiredGroups) groupWorkspaceCache.set(group.id, workspaceId);
+
+        const existingGroupIdsStartedAt = highResNowMs();
+        const existingGroupIds = new Set<string>(
+          (await db.tabGroups.where("workspaceId").equals(workspaceId).primaryKeys()) as string[]
+        );
+        existingGroupIdsQueryMs = highResNowMs() - existingGroupIdsStartedAt;
+        existingGroupIdsCount = existingGroupIds.size;
+
+        if (desiredGroups.length > 0) {
+          await db.tabGroups.bulkPut(desiredGroups);
+          rowsWritten += desiredGroups.length;
+          materializedGroupCount = desiredGroups.length;
+        }
+
+        deletedGroupIds = [];
+        for (const id of existingGroupIds) {
+          if (!desiredGroupIds.has(id)) deletedGroupIds.push(id);
+        }
+
+        if (deletedGroupIds.length > 0) {
+          await db.tabGroups.bulkDelete(deletedGroupIds);
+          await db.tabEntries.where("groupId").anyOf(deletedGroupIds).delete();
+          rowsDeleted += deletedGroupIds.length;
+        }
       }
 
-      deletedGroupIds = [];
-      for (const id of existingGroupIds) {
-        if (!desiredGroupIds.has(id)) deletedGroupIds.push(id);
-      }
-
-      if (deletedGroupIds.length > 0) {
-        await db.tabGroups.bulkDelete(deletedGroupIds);
-        // Remove all tabs for removed groups.
-        await db.tabEntries.where("groupId").anyOf(deletedGroupIds).delete();
-        rowsDeleted += deletedGroupIds.length;
-      }
-
-      // Tabs: replace for all current groups in this workspace.
-      const groupIds = desiredGroups.map((g) => g.id);
-      if (groupIds.length > 0) {
+      if (targetTabGroupIds.length > 0) {
         const existingTabIdsStartedAt = highResNowMs();
         const existingTabIds = new Set<string>(
-          (await db.tabEntries.where("groupId").anyOf(groupIds).primaryKeys()) as string[]
+          (await db.tabEntries.where("groupId").anyOf(targetTabGroupIds).primaryKeys()) as string[]
         );
         existingTabIdsQueryMs = highResNowMs() - existingTabIdsStartedAt;
         existingTabIdsCount = existingTabIds.size;
-        const desiredTabIds = new Set(desiredTabs.map((t) => t.id));
+
+        const existingTargetGroupIds = new Set(
+          targetTabGroupIds.filter((groupId) => desiredGroupIds.has(groupId))
+        );
+        const desiredTabs = buildDesiredTabEntriesForGroups({
+          yTabs,
+          yGroupTabsMap,
+          groupIds: existingTargetGroupIds,
+        });
+        const desiredTabIds = new Set(desiredTabs.map((tab) => tab.id));
 
         if (desiredTabs.length > 0) {
           await db.tabEntries.bulkPut(desiredTabs);
           rowsWritten += desiredTabs.length;
+          materializedTabCount = desiredTabs.length;
         }
 
         const toDeleteTabs: string[] = [];
@@ -821,6 +882,8 @@ async function materializeWorkspaceOnce(
           await db.tabEntries.bulkDelete(toDeleteTabs);
           rowsDeleted += toDeleteTabs.length;
         }
+
+        materializedTabGroupCount = targetTabGroupIds.length;
       }
 
       // Clean local mappings for groups that were removed.
@@ -831,6 +894,10 @@ async function materializeWorkspaceOnce(
     const cleanupStartedAt = highResNowMs();
     await cleanupLocalStateForDeletedGroups(deletedGroupIds);
     cleanupMs = highResNowMs() - cleanupStartedAt;
+
+    for (const groupId of deletedGroupIds) {
+      groupWorkspaceCache.delete(groupId);
+    }
 
     broadcastDbInvalidated({ scope: "workspace", workspaceId, cause });
     notifyDbMaterialized("workspace", workspaceId, cause);
@@ -844,11 +911,15 @@ async function materializeWorkspaceOnce(
         workspaceId,
       },
       counts: {
-        groups: desiredGroups.length,
-        tabs: desiredTabs.length,
+        desiredGroups: desiredGroupCount,
+        desiredTabs: desiredTabCount,
+        materializedGroups: materializedGroupCount,
+        materializedTabGroups: materializedTabGroupCount,
+        materializedTabs: materializedTabCount,
         rowsWritten,
         rowsDeleted,
         deletedGroups: deletedGroupIds.length,
+        ...describeWorkspaceMaterializeInvalidation(invalidation),
       },
     });
     await recordExtensionDiagnostic({
@@ -861,28 +932,34 @@ async function materializeWorkspaceOnce(
       },
       durationMs: transactionMs,
       counts: {
-        desiredGroups: desiredGroups.length,
-        desiredTabs: desiredTabs.length,
+        desiredGroups: desiredGroupCount,
+        desiredTabs: desiredTabCount,
+        materializedGroups: materializedGroupCount,
+        materializedTabGroups: materializedTabGroupCount,
+        materializedTabs: materializedTabCount,
         existingGroups: existingGroupIdsCount,
         existingTabs: existingTabIdsCount,
         rowsWritten,
         rowsDeleted,
+        ...describeWorkspaceMaterializeInvalidation(invalidation),
       },
     });
-    await recordExtensionDiagnostic({
-      operation: "dexie.query",
-      profileKey: "dexie.query.materialize-workspace.existing-group-ids",
-      status: "success",
-      cause: cause.reason ?? cause.source,
-      ids: {
-        workspaceId,
-      },
-      durationMs: existingGroupIdsQueryMs,
-      counts: {
-        rows: existingGroupIdsCount,
-      },
-    });
-    if (desiredGroups.length > 0) {
+    if (invalidation.rematerializeGroups) {
+      await recordExtensionDiagnostic({
+        operation: "dexie.query",
+        profileKey: "dexie.query.materialize-workspace.existing-group-ids",
+        status: "success",
+        cause: cause.reason ?? cause.source,
+        ids: {
+          workspaceId,
+        },
+        durationMs: existingGroupIdsQueryMs,
+        counts: {
+          rows: existingGroupIdsCount,
+        },
+      });
+    }
+    if (targetTabGroupIds.length > 0) {
       await recordExtensionDiagnostic({
         operation: "dexie.query",
         profileKey: "dexie.query.materialize-workspace.existing-tab-ids",
@@ -894,7 +971,7 @@ async function materializeWorkspaceOnce(
         durationMs: existingTabIdsQueryMs,
         counts: {
           rows: existingTabIdsCount,
-          groups: desiredGroups.length,
+          groups: targetTabGroupIds.length,
         },
       });
     }
@@ -939,11 +1016,19 @@ function scheduleMaterializeRoot(cause: TabberDocUpdateCause = DEFAULT_UPDATE_CA
 
 function scheduleMaterializeWorkspace(
   workspaceId: string,
-  cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE
+  cause: TabberDocUpdateCause = DEFAULT_UPDATE_CAUSE,
+  invalidation: WorkspaceMaterializeInvalidation = createWorkspaceMaterializeInvalidation({
+    rematerializeGroups: true,
+    rematerializeAllTabs: true,
+  })
 ): void {
   pendingWorkspaceCauses.set(
     workspaceId,
     mergeMaterializerCause(pendingWorkspaceCauses.get(workspaceId), cause)
+  );
+  pendingWorkspaceInvalidations.set(
+    workspaceId,
+    mergeWorkspaceMaterializeInvalidation(pendingWorkspaceInvalidations.get(workspaceId), invalidation)
   );
   void recordExtensionDiagnostic({
     operation: "materialize.workspace.schedule",
@@ -954,18 +1039,141 @@ function scheduleMaterializeWorkspace(
     },
     counts: {
       applyToLinkedWindows: pendingWorkspaceCauses.get(workspaceId)?.applyToLinkedWindows ? 1 : 0,
+      ...describeWorkspaceMaterializeInvalidation(pendingWorkspaceInvalidations.get(workspaceId)),
     },
   });
   if (workspaceMaterializeTimers.has(workspaceId)) return;
   const timer = setTimeout(() => {
     const nextCause = pendingWorkspaceCauses.get(workspaceId) ?? DEFAULT_UPDATE_CAUSE;
+    const nextInvalidation =
+      pendingWorkspaceInvalidations.get(workspaceId) ??
+      createWorkspaceMaterializeInvalidation({
+        rematerializeGroups: true,
+        rematerializeAllTabs: true,
+      });
     pendingWorkspaceCauses.delete(workspaceId);
+    pendingWorkspaceInvalidations.delete(workspaceId);
     workspaceMaterializeTimers.delete(workspaceId);
-    void materializeWorkspaceOnce(workspaceId, nextCause).catch((err) =>
+    void materializeWorkspaceOnce(workspaceId, nextCause, nextInvalidation).catch((err) =>
       console.warn("[Tabber] Workspace materializer failed:", { workspaceId, err })
     );
   }, 50) as unknown as number;
   workspaceMaterializeTimers.set(workspaceId, timer);
+}
+
+function collectDirtyGroupIdsFromTabEvent(
+  yTabs: Y.Map<YTabEntryRecord>,
+  event: Y.YMapEvent<YTabEntryRecord>
+): string[] {
+  const dirtyGroupIds = new Set<string>();
+
+  for (const [tabEntryId, change] of event.changes.keys.entries()) {
+    const nextValue = yTabs.get(tabEntryId);
+    if (nextValue?.groupId) dirtyGroupIds.add(nextValue.groupId);
+
+    const oldValue = change.oldValue;
+    if (
+      oldValue &&
+      typeof oldValue === "object" &&
+      "groupId" in oldValue &&
+      typeof oldValue.groupId === "string" &&
+      oldValue.groupId
+    ) {
+      dirtyGroupIds.add(oldValue.groupId);
+    }
+  }
+
+  return Array.from(dirtyGroupIds);
+}
+
+function createWorkspaceListenerState(workspaceId: string, wsDoc: Y.Doc): WorkspaceListenerState {
+  const yGroups = getWorkspaceGroupsMap(wsDoc);
+  const yTabs = getWorkspaceTabsMap(wsDoc);
+  const yGroupTabsMap = getWorkspaceGroupTabsMap(wsDoc);
+  const groupOrderArrayCleanup = new Map<string, { array: Y.Array<string>; cleanup: () => void }>();
+
+  const syncGroupOrderArrayObservers = (): void => {
+    const nextGroupIds = new Set(Array.from(yGroupTabsMap.keys()));
+
+    for (const [groupId, entry] of groupOrderArrayCleanup.entries()) {
+      const nextArray = yGroupTabsMap.get(groupId);
+      if (nextArray === entry.array) continue;
+      entry.cleanup();
+      groupOrderArrayCleanup.delete(groupId);
+    }
+
+    for (const groupId of nextGroupIds) {
+      const nextArray = yGroupTabsMap.get(groupId);
+      if (!nextArray || groupOrderArrayCleanup.get(groupId)?.array === nextArray) continue;
+
+      const onOrderUpdate = (_event: Y.YArrayEvent<string>, transaction: Y.Transaction) => {
+        scheduleMaterializeWorkspace(
+          workspaceId,
+          classifyTabberDocUpdateOrigin(transaction.origin),
+          createWorkspaceMaterializeInvalidation({
+            dirtyTabGroupIds: [groupId],
+          })
+        );
+      };
+
+      nextArray.observe(onOrderUpdate);
+      groupOrderArrayCleanup.set(groupId, {
+        array: nextArray,
+        cleanup: () => nextArray.unobserve(onOrderUpdate),
+      });
+    }
+  };
+
+  const onGroupsUpdate = (_event: Y.YMapEvent<YTabGroupRecord>, transaction: Y.Transaction) => {
+    scheduleMaterializeWorkspace(
+      workspaceId,
+      classifyTabberDocUpdateOrigin(transaction.origin),
+      createWorkspaceMaterializeInvalidation({
+        rematerializeGroups: true,
+      })
+    );
+  };
+
+  const onTabsUpdate = (event: Y.YMapEvent<YTabEntryRecord>, transaction: Y.Transaction) => {
+    const dirtyTabGroupIds = collectDirtyGroupIdsFromTabEvent(yTabs, event);
+    scheduleMaterializeWorkspace(
+      workspaceId,
+      classifyTabberDocUpdateOrigin(transaction.origin),
+      dirtyTabGroupIds.length > 0
+        ? createWorkspaceMaterializeInvalidation({
+            dirtyTabGroupIds,
+          })
+        : createWorkspaceMaterializeInvalidation({
+            rematerializeAllTabs: true,
+          })
+    );
+  };
+
+  const onGroupTabsMapUpdate = (event: Y.YMapEvent<Y.Array<string>>, transaction: Y.Transaction) => {
+    syncGroupOrderArrayObservers();
+    scheduleMaterializeWorkspace(
+      workspaceId,
+      classifyTabberDocUpdateOrigin(transaction.origin),
+      createWorkspaceMaterializeInvalidation({
+        dirtyTabGroupIds: Array.from(event.keysChanged),
+      })
+    );
+  };
+
+  yGroups.observe(onGroupsUpdate);
+  yTabs.observe(onTabsUpdate);
+  yGroupTabsMap.observe(onGroupTabsMapUpdate);
+  syncGroupOrderArrayObservers();
+
+  return {
+    cleanup: () => {
+      yGroups.unobserve(onGroupsUpdate);
+      yTabs.unobserve(onTabsUpdate);
+      yGroupTabsMap.unobserve(onGroupTabsMapUpdate);
+      for (const entry of groupOrderArrayCleanup.values()) entry.cleanup();
+      groupOrderArrayCleanup.clear();
+    },
+  };
 }
 
 async function ensureWorkspaceListenersMatchRoot(
@@ -995,23 +1203,34 @@ async function ensureWorkspaceListenersMatchRoot(
     if (workspaceListenerCleanup.has(workspaceId)) continue;
     const ws = await getWorkspaceDocHandle(workspaceId);
     if (!isMaterializerActivationCurrent(expectedActivationId)) return;
-    const onUpdate = (_update: Uint8Array, origin: unknown) =>
-      scheduleMaterializeWorkspace(workspaceId, classifyTabberDocUpdateOrigin(origin));
-    ws.doc.on("update", onUpdate);
-    workspaceListenerCleanup.set(workspaceId, () => ws.doc.off("update", onUpdate));
-    scheduleMaterializeWorkspace(workspaceId, {
-      source: "remote",
-      applyToLinkedWindows: true,
-      reason: "owner-activation",
-    });
+    workspaceListenerCleanup.set(workspaceId, createWorkspaceListenerState(workspaceId, ws.doc));
+    scheduleMaterializeWorkspace(
+      workspaceId,
+      {
+        source: "remote",
+        applyToLinkedWindows: true,
+        reason: "owner-activation",
+      },
+      createWorkspaceMaterializeInvalidation({
+        rematerializeGroups: true,
+        rematerializeAllTabs: true,
+      })
+    );
   }
 
   // Remove listeners for deleted workspaces and clear their materialized tables.
   for (const [workspaceId, cleanup] of workspaceListenerCleanup.entries()) {
     if (!isMaterializerActivationCurrent(expectedActivationId)) return;
     if (workspaceIds.has(workspaceId)) continue;
-    cleanup();
+    cleanup.cleanup();
     workspaceListenerCleanup.delete(workspaceId);
+    const pendingTimer = workspaceMaterializeTimers.get(workspaceId);
+    if (pendingTimer !== undefined) {
+      clearTimeout(pendingTimer);
+      workspaceMaterializeTimers.delete(workspaceId);
+    }
+    pendingWorkspaceCauses.delete(workspaceId);
+    pendingWorkspaceInvalidations.delete(workspaceId);
     const groupIds = (await db.tabGroups.where("workspaceId").equals(workspaceId).primaryKeys()) as string[];
     await db.transaction("rw", db.tabGroups, db.tabEntries, async () => {
       await db.tabEntries.where("groupId").anyOf(groupIds).delete();
@@ -1109,8 +1328,9 @@ function stopYjsMaterializer(): void {
   for (const timer of workspaceMaterializeTimers.values()) clearTimeout(timer);
   workspaceMaterializeTimers.clear();
   pendingWorkspaceCauses.clear();
+  pendingWorkspaceInvalidations.clear();
 
-  for (const cleanup of workspaceListenerCleanup.values()) cleanup();
+  for (const cleanup of workspaceListenerCleanup.values()) cleanup.cleanup();
   workspaceListenerCleanup.clear();
 }
 

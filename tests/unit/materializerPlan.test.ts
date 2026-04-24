@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_UPDATE_CAUSE, diffWorkspaceListenerIds, mergeMaterializerCause } from "../../apps/extension/src/lib/materializerPlan";
+import {
+  createWorkspaceMaterializeInvalidation,
+  DEFAULT_UPDATE_CAUSE,
+  describeWorkspaceMaterializeInvalidation,
+  diffWorkspaceListenerIds,
+  hasWorkspaceMaterializeInvalidationWork,
+  mergeMaterializerCause,
+  mergeWorkspaceMaterializeInvalidation,
+} from "../../apps/extension/src/lib/materializerPlan";
 
 describe("materializerPlan", () => {
   it("prefers linked-window causes and higher priority sources", () => {
@@ -34,6 +42,45 @@ describe("materializerPlan", () => {
     expect(diffWorkspaceListenerIds(["a", "b"], ["b", "c"])).toEqual({
       added: ["c"],
       removed: ["a"],
+    });
+  });
+
+  it("merges workspace invalidations without dropping dirty groups", () => {
+    const merged = mergeWorkspaceMaterializeInvalidation(
+      createWorkspaceMaterializeInvalidation({
+        rematerializeGroups: true,
+        dirtyTabGroupIds: ["group-a"],
+        dirtyTabEntryIds: ["tab-a"],
+      }),
+      createWorkspaceMaterializeInvalidation({
+        rematerializeAllTabs: true,
+        dirtyTabGroupIds: ["group-b", "group-a"],
+        dirtyTabEntryIds: ["tab-b", "tab-a"],
+      })
+    );
+
+    expect(hasWorkspaceMaterializeInvalidationWork(merged)).toBe(true);
+    expect(merged.rematerializeGroups).toBe(true);
+    expect(merged.rematerializeAllTabs).toBe(true);
+    expect(Array.from(merged.dirtyTabGroupIds).sort()).toEqual(["group-a", "group-b"]);
+    expect(Array.from(merged.dirtyTabEntryIds).sort()).toEqual(["tab-a", "tab-b"]);
+    expect(describeWorkspaceMaterializeInvalidation(merged)).toEqual({
+      rematerializeGroups: 1,
+      rematerializeAllTabs: 1,
+      dirtyTabGroups: 2,
+      dirtyTabEntries: 2,
+    });
+  });
+
+  it("treats an empty invalidation as no work", () => {
+    const invalidation = createWorkspaceMaterializeInvalidation();
+
+    expect(hasWorkspaceMaterializeInvalidationWork(invalidation)).toBe(false);
+    expect(describeWorkspaceMaterializeInvalidation(invalidation)).toEqual({
+      rematerializeGroups: 0,
+      rematerializeAllTabs: 0,
+      dirtyTabGroups: 0,
+      dirtyTabEntries: 0,
     });
   });
 });

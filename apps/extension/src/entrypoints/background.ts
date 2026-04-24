@@ -130,6 +130,26 @@ interface PersistedAutoUpdateRetryState {
   notBefore: number;
 }
 
+interface PendingAutoUpdateRequest {
+  groupId: string;
+  reason: string;
+  materializationId?: string;
+  enqueuedAt: number;
+  generation: number;
+}
+
+interface AutoUpdateSchedulerState {
+  running: boolean;
+  runningRequest: PendingAutoUpdateRequest | null;
+  pending: PendingAutoUpdateRequest | null;
+  generation: number;
+  completedGeneration: number;
+  waiters: Array<{
+    generation: number;
+    resolve: () => void;
+  }>;
+}
+
 interface PersistedReconcileState {
   pending: boolean;
   lastRequestedAtMs: number;
@@ -197,7 +217,8 @@ async function resetBackgroundRuntimeStateForTests(): Promise<void> {
   ensurePinnedLastActivatedEnsureMs.clear();
   ensurePinnedRetryState.clear();
   detachedTabs.clear();
-  autoUpdateInWindowQueue.clear();
+  resolveAllAutoUpdateWaitersForTests();
+  autoUpdateSchedulerByWindowId.clear();
   autoUpdateActiveWindows.clear();
   reconcileSuppressUntilMs.clear();
   reconcileSuppressedActiveWindows.clear();
@@ -545,7 +566,7 @@ async function ensurePinnedTabsInAllWindows(): Promise<void> {
   }
 }
 
-const autoUpdateInWindowQueue = new Map<number, Promise<void>>();
+const autoUpdateSchedulerByWindowId = new Map<number, AutoUpdateSchedulerState>();
 const autoUpdateActiveWindows = new Set<number>();
 const reconcileSuppressUntilMs = new Map<number, number>();
 const reconcileSuppressedActiveWindows = new Set<number>();
@@ -820,20 +841,44 @@ async function runReconcile(windowId: number): Promise<void> {
   }
 }
 
-async function runExclusiveAutoUpdateForWindow(windowId: number, fn: () => Promise<void>): Promise<void> {
-  const previous = autoUpdateInWindowQueue.get(windowId) ?? Promise.resolve();
+function createAutoUpdateSchedulerState(): AutoUpdateSchedulerState {
+  return {
+    running: false,
+    runningRequest: null,
+    pending: null,
+    generation: 0,
+    completedGeneration: 0,
+    waiters: [],
+  };
+}
 
-  const next = previous
-    .catch(() => undefined)
-    .then(fn)
-    .finally(() => {
-      if (autoUpdateInWindowQueue.get(windowId) === next) {
-        autoUpdateInWindowQueue.delete(windowId);
-      }
-    });
+function getAutoUpdateSchedulerState(windowId: number): AutoUpdateSchedulerState {
+  let state = autoUpdateSchedulerByWindowId.get(windowId);
+  if (!state) {
+    state = createAutoUpdateSchedulerState();
+    autoUpdateSchedulerByWindowId.set(windowId, state);
+  }
+  return state;
+}
 
-  autoUpdateInWindowQueue.set(windowId, next);
-  await next;
+function notifyAutoUpdateWaiters(state: AutoUpdateSchedulerState): void {
+  const ready = state.waiters.filter((waiter) => waiter.generation <= state.completedGeneration);
+  state.waiters = state.waiters.filter((waiter) => waiter.generation > state.completedGeneration);
+  for (const waiter of ready) waiter.resolve();
+}
+
+function waitForAutoUpdateGeneration(state: AutoUpdateSchedulerState, generation: number): Promise<void> {
+  if (generation <= state.completedGeneration) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    state.waiters.push({ generation, resolve });
+  });
+}
+
+function resolveAllAutoUpdateWaitersForTests(): void {
+  for (const state of autoUpdateSchedulerByWindowId.values()) {
+    state.completedGeneration = Math.max(state.completedGeneration, state.generation);
+    notifyAutoUpdateWaiters(state);
+  }
 }
 
 function scheduleAutoUpdateRetry(windowId: number, groupId: string, reason: string): void {
@@ -905,105 +950,179 @@ function scheduleReconcile(windowId: number, reason: string): void {
   scheduleReconcileTimer(windowId);
 }
 
-async function requestAutoUpdate(windowId: number, groupId: string, reason: string): Promise<void> {
-  await applyGroupToLinkedWindow(windowId, groupId, reason);
+function isDuplicateAutoUpdateRequest(
+  request: PendingAutoUpdateRequest | null,
+  groupId: string,
+  materializationId: string | undefined
+): boolean {
+  return (
+    !!materializationId &&
+    !!request &&
+    request.groupId === groupId &&
+    request.materializationId === materializationId
+  );
 }
 
-async function applyGroupToLinkedWindow(windowId: number, groupId: string, reason: string): Promise<void> {
-  const alreadyQueued = autoUpdateInWindowQueue.has(windowId);
+async function requestAutoUpdate(
+  windowId: number,
+  groupId: string,
+  reason: string,
+  materializationId?: string
+): Promise<void> {
+  const state = getAutoUpdateSchedulerState(windowId);
+  const duplicateRequest = isDuplicateAutoUpdateRequest(state.runningRequest, groupId, materializationId)
+    ? state.runningRequest
+    : isDuplicateAutoUpdateRequest(state.pending, groupId, materializationId)
+      ? state.pending
+      : null;
+
+  if (duplicateRequest) {
+    const applied = waitForAutoUpdateGeneration(state, duplicateRequest.generation);
+    await recordExtensionDiagnostic({
+      operation: "auto-update.request",
+      profileKey: "auto-update.request.linked-window",
+      status: "deferred",
+      ids: {
+        windowId,
+        groupId,
+      },
+      cause: reason,
+      counts: {
+        queued: 1,
+        collapsed: 1,
+        duplicate: 1,
+        generation: duplicateRequest.generation,
+        pending: state.pending ? 1 : 0,
+        running: state.running ? 1 : 0,
+      },
+      detail: {
+        materializationId: materializationId ?? "",
+      },
+    });
+
+    await applied;
+    return;
+  }
+
+  const hadPending = state.pending !== null;
+  const status = state.running || hadPending ? "deferred" : "scheduled";
+  state.generation += 1;
+  const generation = state.generation;
+  state.pending = {
+    groupId,
+    reason,
+    materializationId,
+    enqueuedAt: highResNowMs(),
+    generation,
+  };
+
   await recordExtensionDiagnostic({
     operation: "auto-update.request",
     profileKey: "auto-update.request.linked-window",
-    status: alreadyQueued ? "deferred" : "scheduled",
+    status,
     ids: {
       windowId,
       groupId,
     },
     cause: reason,
     counts: {
-      queued: alreadyQueued ? 1 : 0,
+      queued: status === "scheduled" ? 0 : 1,
+      collapsed: hadPending ? 1 : 0,
+      generation,
+      pending: state.pending ? 1 : 0,
+      running: state.running ? 1 : 0,
     },
+    detail: materializationId
+      ? {
+          materializationId,
+        }
+      : undefined,
   });
-  const enqueuedAt = highResNowMs();
-  await runExclusiveAutoUpdateForWindow(windowId, async () => {
-    const startedAt = highResNowMs();
-    const queuedMs = elapsedHighResMs(enqueuedAt, startedAt);
-    try {
-      if (isAutoUpdateSuppressedForWindow(windowId)) {
-        await recordExtensionDiagnostic({
-          operation: "auto-update.apply",
-          status: "suppressed",
-          ids: {
-            windowId,
-            groupId,
-          },
-          cause: reason,
-          counts: {
-            queuedMs,
-          },
-        });
-        scheduleAutoUpdateRetry(windowId, groupId, reason);
-        return;
-      }
 
-      const group = await getTabGroup(groupId);
-      if (!group) throw new Error(`Tab group not found: ${groupId}`);
-      if (!group.autoUpdate) {
-        clearAutoUpdateRetryState(windowId);
-        return;
-      }
+  const applied = waitForAutoUpdateGeneration(state, generation);
 
-      cancelReconcile(windowId);
-      clearAutoUpdateRetryState(windowId);
+  if (!state.running) {
+    void runAutoUpdateSchedulerForWindow(windowId, state).catch((err) => {
+      console.warn(`[Tabber] Auto-update scheduler failed for window ${windowId}:`, err);
+    });
+  }
 
-      console.debug(`[Tabber] Auto-updating window ${windowId} (${reason}) <- group ${groupId}`);
-      autoUpdateActiveWindows.add(windowId);
+  await applied;
+}
+
+async function runAutoUpdateSchedulerForWindow(
+  windowId: number,
+  state: AutoUpdateSchedulerState = getAutoUpdateSchedulerState(windowId)
+): Promise<void> {
+  if (state.running) return;
+  state.running = true;
+  try {
+    while (state.pending) {
+      const request = state.pending;
+      state.pending = null;
+      state.runningRequest = request;
       try {
-        await syncWindowFromTabGroup(windowId, groupId);
-        await recordExtensionDiagnostic({
-          operation: "auto-update.apply",
-          status: "success",
-          durationMs: elapsedHighResMs(startedAt),
-          ids: {
-            windowId,
-            groupId,
-          },
-          cause: reason,
-          counts: {
-            queuedMs,
-          },
-        });
+        await applyGroupToLinkedWindow(windowId, request);
+      } catch (err) {
+        console.warn(`[Tabber] Auto-update failed (${request.reason}) for window ${windowId}:`, err);
       } finally {
-        autoUpdateActiveWindows.delete(windowId);
-        // Ignore the immediate tab events caused by the apply pass.
-        suppressReconcileForWindow(windowId, 300);
-        scheduleReconcileTimer(windowId);
+        if (state.runningRequest === request) state.runningRequest = null;
+        state.completedGeneration = Math.max(state.completedGeneration, request.generation);
+        notifyAutoUpdateWaiters(state);
       }
-    } catch (err) {
-      if (isNoSuchWindowError(err)) {
-        clearAutoUpdateRetryState(windowId);
-        await unlinkWindowByBrowserId(windowId).catch(() => undefined);
-        return;
-      }
+    }
+  } finally {
+    state.running = false;
+    if (state.pending) {
+      void runAutoUpdateSchedulerForWindow(windowId, state).catch((err) => {
+        console.warn(`[Tabber] Auto-update scheduler failed for window ${windowId}:`, err);
+      });
+    } else if (state.waiters.length === 0) {
+      autoUpdateSchedulerByWindowId.delete(windowId);
+    }
+  }
+}
 
-      const message = String(err);
-      if (message.includes("Tab group not found:")) {
-        console.warn(`[Tabber] Unlinking window ${windowId} after auto-update failure:`, message);
-        clearAutoUpdateRetryState(windowId);
-        await unlinkWindowByBrowserId(windowId).catch(() => undefined);
-        return;
-      }
-
-      if (isTabsCannotBeEditedError(err)) {
-        // Tab strip is in a transient "dragging" state; retry shortly.
-        scheduleAutoUpdateRetry(windowId, groupId, "retry-tabs-not-editable");
-        return;
-      }
-
-      console.warn(`[Tabber] Auto-update failed (${reason}) for window ${windowId}:`, err);
+async function applyGroupToLinkedWindow(windowId: number, request: PendingAutoUpdateRequest): Promise<void> {
+  const { groupId, reason, enqueuedAt, generation } = request;
+  const startedAt = highResNowMs();
+  const queuedMs = elapsedHighResMs(enqueuedAt, startedAt);
+  try {
+    if (isAutoUpdateSuppressedForWindow(windowId)) {
       await recordExtensionDiagnostic({
         operation: "auto-update.apply",
-        status: "error",
+        status: "suppressed",
+        ids: {
+          windowId,
+          groupId,
+        },
+        cause: reason,
+        counts: {
+          queuedMs,
+          generation,
+        },
+      });
+      scheduleAutoUpdateRetry(windowId, groupId, reason);
+      return;
+    }
+
+    const group = await getTabGroup(groupId);
+    if (!group) throw new Error(`Tab group not found: ${groupId}`);
+    if (!group.autoUpdate) {
+      clearAutoUpdateRetryState(windowId);
+      return;
+    }
+
+    cancelReconcile(windowId);
+    clearAutoUpdateRetryState(windowId);
+
+    console.debug(`[Tabber] Auto-updating window ${windowId} (${reason}) <- group ${groupId}`);
+    autoUpdateActiveWindows.add(windowId);
+    try {
+      await syncWindowFromTabGroup(windowId, groupId);
+      await recordExtensionDiagnostic({
+        operation: "auto-update.apply",
+        status: "success",
         durationMs: elapsedHighResMs(startedAt),
         ids: {
           windowId,
@@ -1012,16 +1131,62 @@ async function applyGroupToLinkedWindow(windowId: number, groupId: string, reaso
         cause: reason,
         counts: {
           queuedMs,
-        },
-        detail: {
-          message: err instanceof Error ? err.message : String(err),
+          generation,
         },
       });
+    } finally {
+      autoUpdateActiveWindows.delete(windowId);
+      // Ignore the immediate tab events caused by the apply pass.
+      suppressReconcileForWindow(windowId, 300);
+      scheduleReconcileTimer(windowId);
     }
-  });
+  } catch (err) {
+    if (isNoSuchWindowError(err)) {
+      clearAutoUpdateRetryState(windowId);
+      await unlinkWindowByBrowserId(windowId).catch(() => undefined);
+      return;
+    }
+
+    const message = String(err);
+    if (message.includes("Tab group not found:")) {
+      console.warn(`[Tabber] Unlinking window ${windowId} after auto-update failure:`, message);
+      clearAutoUpdateRetryState(windowId);
+      await unlinkWindowByBrowserId(windowId).catch(() => undefined);
+      return;
+    }
+
+    if (isTabsCannotBeEditedError(err)) {
+      // Tab strip is in a transient "dragging" state; retry shortly.
+      scheduleAutoUpdateRetry(windowId, groupId, "retry-tabs-not-editable");
+      return;
+    }
+
+    console.warn(`[Tabber] Auto-update failed (${reason}) for window ${windowId}:`, err);
+    await recordExtensionDiagnostic({
+      operation: "auto-update.apply",
+      status: "error",
+      durationMs: elapsedHighResMs(startedAt),
+      ids: {
+        windowId,
+        groupId,
+      },
+      cause: reason,
+      counts: {
+        queuedMs,
+        generation,
+      },
+      detail: {
+        message: err instanceof Error ? err.message : String(err),
+      },
+    });
+  }
 }
 
-async function scheduleAutoUpdateForWorkspace(workspaceId: string, reason: string): Promise<void> {
+async function scheduleAutoUpdateForWorkspace(
+  workspaceId: string,
+  reason: string,
+  materializationId?: string
+): Promise<void> {
   const mappings = (await db.windowMappings.toArray()).filter((m) => m.isLinked);
   if (mappings.length === 0) return;
 
@@ -1029,15 +1194,15 @@ async function scheduleAutoUpdateForWorkspace(workspaceId: string, reason: strin
     const group = await getTabGroup(mapping.groupId);
     if (!group) continue;
     if (group.workspaceId !== workspaceId) continue;
-    await requestAutoUpdate(mapping.browserWindowId, mapping.groupId, reason);
+    await requestAutoUpdate(mapping.browserWindowId, mapping.groupId, reason, materializationId);
   }
 }
 
-async function scheduleAutoUpdateForAllLinked(reason: string): Promise<void> {
+async function scheduleAutoUpdateForAllLinked(reason: string, materializationId?: string): Promise<void> {
   const mappings = (await db.windowMappings.toArray()).filter((m) => m.isLinked);
   if (mappings.length === 0) return;
   for (const mapping of mappings) {
-    await requestAutoUpdate(mapping.browserWindowId, mapping.groupId, reason);
+    await requestAutoUpdate(mapping.browserWindowId, mapping.groupId, reason, materializationId);
   }
 }
 
@@ -1136,6 +1301,7 @@ function getBackgroundIdleSnapshot(): {
   reconcilePending: number;
   reconcileRunning: number;
   autoUpdateActive: number;
+  autoUpdatePending: number;
   autoUpdateRetries: number;
   ensurePinnedQueued: number;
   ensurePinnedRetries: number;
@@ -1148,12 +1314,16 @@ function getBackgroundIdleSnapshot(): {
     if (state.pending || state.timerId !== undefined) reconcilePending += 1;
     if (state.running) reconcileRunning += 1;
   }
+  const autoUpdatePending = Array.from(autoUpdateSchedulerByWindowId.values()).filter(
+    (state) => state.pending || state.running || state.waiters.length > 0
+  ).length;
 
   return {
     ownerActive: backgroundOwnsSync,
     reconcilePending,
     reconcileRunning,
     autoUpdateActive: autoUpdateActiveWindows.size,
+    autoUpdatePending,
     autoUpdateRetries: autoUpdateRetryState.size,
     ensurePinnedQueued: ensurePinnedInWindowQueue.size,
     ensurePinnedRetries: ensurePinnedRetryState.size,
@@ -1181,6 +1351,7 @@ async function waitForBackgroundIdle(timeoutMs = 10_000): Promise<ReturnType<typ
       snapshot.reconcilePending === 0 &&
       snapshot.reconcileRunning === 0 &&
       snapshot.autoUpdateActive === 0 &&
+      snapshot.autoUpdatePending === 0 &&
       snapshot.autoUpdateRetries === 0 &&
       snapshot.ensurePinnedQueued === 0 &&
       snapshot.ensurePinnedRetries === 0 &&
@@ -1566,13 +1737,15 @@ export default defineBackground(() => {
       const scope = (msg as { scope?: unknown }).scope;
       const workspaceId = (msg as { workspaceId?: unknown }).workspaceId;
       const cause = (msg as { cause?: unknown }).cause;
+      const materializationId = (msg as { materializationId?: unknown }).materializationId;
+      const applyToken = typeof materializationId === "string" && materializationId ? materializationId : undefined;
 
       if (!shouldApplyMaterializedCause(cause)) return;
 
       const promise =
         scope === "workspace" && typeof workspaceId === "string" && workspaceId
-          ? scheduleAutoUpdateForWorkspace(workspaceId, "db-materialized-workspace")
-          : scheduleAutoUpdateForAllLinked("db-materialized-root");
+          ? scheduleAutoUpdateForWorkspace(workspaceId, "db-materialized-workspace", applyToken)
+          : scheduleAutoUpdateForAllLinked("db-materialized-root", applyToken);
 
       return respond(
         promise.catch((err) => {
@@ -1615,13 +1788,13 @@ export default defineBackground(() => {
     if (!shouldApplyMaterializedCause(msg.cause)) return;
 
     if (msg.scope === "workspace" && msg.workspaceId) {
-      scheduleAutoUpdateForWorkspace(msg.workspaceId, "db-invalidated-workspace").catch((err) => {
+      scheduleAutoUpdateForWorkspace(msg.workspaceId, "db-invalidated-workspace", msg.materializationId).catch((err) => {
         console.warn("[Tabber] Failed to auto-update workspace windows:", err);
       });
       return;
     }
 
-    scheduleAutoUpdateForAllLinked("db-invalidated-root").catch((err) => {
+    scheduleAutoUpdateForAllLinked("db-invalidated-root", msg.materializationId).catch((err) => {
       console.warn("[Tabber] Failed to auto-update linked windows:", err);
     });
   });
@@ -1715,7 +1888,12 @@ export default defineBackground(() => {
     ensurePinnedInWindowQueue.delete(windowId);
     ensurePinnedLastActivatedEnsureMs.delete(windowId);
     persistBackgroundRuntimeStateSoon();
-    autoUpdateInWindowQueue.delete(windowId);
+    const autoUpdateState = autoUpdateSchedulerByWindowId.get(windowId);
+    if (autoUpdateState) {
+      autoUpdateState.completedGeneration = Math.max(autoUpdateState.completedGeneration, autoUpdateState.generation);
+      notifyAutoUpdateWaiters(autoUpdateState);
+      autoUpdateSchedulerByWindowId.delete(windowId);
+    }
     autoUpdateActiveWindows.delete(windowId);
     reconcileSuppressUntilMs.delete(windowId);
     autoUpdateSuppressUntilMs.delete(windowId);

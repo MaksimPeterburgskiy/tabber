@@ -821,6 +821,14 @@ _A chronological record of implementation progress._
 - Expanded diagnostics with full/incremental pass flags, desired rows scanned, rows written/deleted, generation, and pass count.
 - Added regression coverage for one-tab metadata edits, root metadata updates without workspace rematerialization, group/order observer reattachment, late group records, and pending delete behavior.
 
+### 2026-04-23 — Phase 4C step 4 browser apply scheduling dedupe
+
+- Replaced the background linked-window apply queue with a per-window latest-wins scheduler so repeated apply requests collapse instead of serially replaying duplicate browser mutations.
+- Added materialization IDs to root/workspace materializer notifications so the runtime message and `BroadcastChannel` invalidation for the same pass share a dedupe token.
+- Kept mid-run state changes safe by allowing one latest pending follow-up when a different materialization arrives during an active apply, while duplicate same-token requests wait on the in-flight generation.
+- Extended background idle tracking to include pending apply scheduler work.
+- Added coverage that materializer runtime and broadcast notifications carry the same materialization ID.
+
 ### 2026-01-16 — Phase 3 basic sync (Yjs)
 
 **Server (`apps/server/`):**

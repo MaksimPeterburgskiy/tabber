@@ -239,8 +239,11 @@ describe("windowAutoUpdate diagnostics", () => {
     const createEvent = profileEvents.find((event) => event.profileKey === "browser.tabs.create.apply-window");
     expect(createEvent?.counts).toEqual({
       requestedCreates: 1,
+      createChunkSize: 20,
       createdTabs: 1,
       missingIds: 0,
+      createChunks: 1,
+      yieldedCreateChunks: 0,
     });
 
     const removeEvent = profileEvents.find((event) => event.profileKey === "browser.tabs.remove.apply-window");
@@ -276,6 +279,112 @@ describe("windowAutoUpdate diagnostics", () => {
       expect.objectContaining({
         operation: "apply.sync-window",
         status: "success",
+      })
+    );
+    expect(testGlobal.browser.tabs.query).toHaveBeenCalledTimes(1);
+  });
+
+  it("short-circuits a true no-op apply after planning", async () => {
+    const recordedEvents: Array<Record<string, unknown>> = [];
+    const desiredEntries = [
+      {
+        id: "entry-1",
+        url: "https://one.test",
+        pinned: false,
+      },
+    ];
+    const existingMappings = [
+      {
+        tabEntryId: "entry-1",
+        browserTabId: 101,
+        groupId: "group-1",
+      },
+    ];
+
+    const db = {
+      tabMappings: {
+        where: vi.fn(() => ({
+          equals: vi.fn(() => ({
+            toArray: vi.fn(async () => existingMappings),
+          })),
+        })),
+        bulkPut: vi.fn(async () => undefined),
+        bulkDelete: vi.fn(async () => undefined),
+      },
+      transaction: vi.fn(async (_mode: string, _table: unknown, run: () => Promise<void>) => run()),
+    };
+
+    vi.doMock("../../apps/extension/src/lib/browserTabs", () => ({
+      getTabNavigationUrl: (tab: { url?: string; pendingUrl?: string }) => tab.url ?? tab.pendingUrl,
+    }));
+    vi.doMock("../../apps/extension/src/lib/db", () => ({
+      db,
+      getTabEntriesForGroup: vi.fn(async () => desiredEntries),
+      getTabGroup: vi.fn(async () => ({
+        id: "group-1",
+        workspaceId: "workspace-1",
+      })),
+    }));
+    vi.doMock("../../apps/extension/src/lib/diagnostics", () => ({
+      profileExtensionDiagnosticStep: async (_event: Record<string, unknown>, run: () => Promise<unknown>) => run(),
+      recordExtensionDiagnostic: vi.fn(async (event: Record<string, unknown>) => {
+        recordedEvents.push(event);
+      }),
+    }));
+
+    const testGlobal = globalThis as typeof globalThis & {
+      browser: {
+        runtime: {
+          getURL: ReturnType<typeof vi.fn>;
+        };
+        tabs: {
+          create: ReturnType<typeof vi.fn>;
+          move: ReturnType<typeof vi.fn>;
+          query: ReturnType<typeof vi.fn>;
+          remove: ReturnType<typeof vi.fn>;
+          update: ReturnType<typeof vi.fn>;
+        };
+      };
+    };
+
+    testGlobal.browser = {
+      runtime: {
+        getURL: vi.fn((path = "") => `chrome-extension://tabber/${path}`),
+      },
+      tabs: {
+        create: vi.fn(async () => {
+          throw new Error("Unexpected create");
+        }),
+        move: vi.fn(async () => undefined),
+        query: vi.fn(async () => [
+          {
+            id: 101,
+            index: 0,
+            url: "https://one.test",
+            pinned: false,
+          },
+        ]),
+        remove: vi.fn(async () => undefined),
+        update: vi.fn(async (tabId: number) => ({
+          id: tabId,
+        })),
+      },
+    };
+
+    const { syncWindowFromTabGroup } = await import("../../apps/extension/src/lib/windowAutoUpdate");
+
+    await syncWindowFromTabGroup(10, "group-1");
+
+    expect(testGlobal.browser.tabs.query).toHaveBeenCalledTimes(1);
+    expect(testGlobal.browser.tabs.create).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.remove).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.update).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.move).not.toHaveBeenCalled();
+    expect(db.transaction).not.toHaveBeenCalled();
+    expect(recordedEvents).toContainEqual(
+      expect.objectContaining({
+        operation: "apply.sync-window",
+        noOp: true,
       })
     );
   });
@@ -749,9 +858,7 @@ describe("windowAutoUpdate diagnostics", () => {
       url: "https://one-updated.test",
     });
     expect(testGlobal.browser.tabs.move).not.toHaveBeenCalled();
-    expect(db.tabMappings.bulkPut).toHaveBeenCalledWith([
-      { tabEntryId: "entry-1", browserTabId: 55, groupId: "group-1" },
-    ]);
+    expect(db.tabMappings.bulkPut).not.toHaveBeenCalled();
   });
 
   it("moves a retained blank replacement tab into the desired order", async () => {
@@ -896,5 +1003,319 @@ describe("windowAutoUpdate diagnostics", () => {
       url: "https://replacement.test",
     });
     expect(moveMock).toHaveBeenCalledWith([55, 77], { index: 0 });
+  });
+
+  it("keeps url-only tab updates concurrent", async () => {
+    const desiredEntries = [
+      {
+        id: "entry-1",
+        url: "https://one-updated.test",
+        pinned: false,
+      },
+      {
+        id: "entry-2",
+        url: "https://two-updated.test",
+        pinned: false,
+      },
+    ];
+    const existingMappings = [
+      {
+        tabEntryId: "entry-1",
+        browserTabId: 101,
+        groupId: "group-1",
+      },
+      {
+        tabEntryId: "entry-2",
+        browserTabId: 102,
+        groupId: "group-1",
+      },
+    ];
+
+    const db = {
+      tabMappings: {
+        where: vi.fn(() => ({
+          equals: vi.fn(() => ({
+            toArray: vi.fn(async () => existingMappings),
+          })),
+        })),
+        bulkPut: vi.fn(async () => undefined),
+        bulkDelete: vi.fn(async () => undefined),
+      },
+      transaction: vi.fn(async (_mode: string, _table: unknown, run: () => Promise<void>) => run()),
+    };
+
+    vi.doMock("../../apps/extension/src/lib/browserTabs", () => ({
+      getTabNavigationUrl: (tab: { url?: string; pendingUrl?: string }) => tab.pendingUrl ?? tab.url,
+    }));
+    vi.doMock("../../apps/extension/src/lib/db", () => ({
+      db,
+      getTabEntriesForGroup: vi.fn(async () => desiredEntries),
+      getTabGroup: vi.fn(async () => ({
+        id: "group-1",
+        workspaceId: "workspace-1",
+      })),
+    }));
+    vi.doMock("../../apps/extension/src/lib/diagnostics", () => ({
+      profileExtensionDiagnosticStep: async (_event: Record<string, unknown>, run: () => Promise<unknown>) => run(),
+      recordExtensionDiagnostic: vi.fn(async () => undefined),
+    }));
+
+    let activeUrlUpdates = 0;
+    let maxActiveUrlUpdates = 0;
+    const testGlobal = globalThis as typeof globalThis & {
+      browser: {
+        runtime: {
+          getURL: ReturnType<typeof vi.fn>;
+        };
+        tabs: {
+          create: ReturnType<typeof vi.fn>;
+          move: ReturnType<typeof vi.fn>;
+          query: ReturnType<typeof vi.fn>;
+          remove: ReturnType<typeof vi.fn>;
+          update: ReturnType<typeof vi.fn>;
+        };
+      };
+    };
+
+    testGlobal.browser = {
+      runtime: {
+        getURL: vi.fn((path = "") => `chrome-extension://tabber/${path}`),
+      },
+      tabs: {
+        create: vi.fn(async () => {
+          throw new Error("Unexpected create");
+        }),
+        move: vi.fn(async () => undefined),
+        query: vi.fn(async () => [
+          {
+            id: 101,
+            index: 0,
+            url: "https://one.test",
+            pinned: false,
+          },
+          {
+            id: 102,
+            index: 1,
+            url: "https://two.test",
+            pinned: false,
+          },
+        ]),
+        remove: vi.fn(async () => undefined),
+        update: vi.fn(async (tabId: number, update: { url?: string; pinned?: boolean }) => {
+          if (update.url !== undefined) {
+            activeUrlUpdates += 1;
+            maxActiveUrlUpdates = Math.max(maxActiveUrlUpdates, activeUrlUpdates);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            activeUrlUpdates -= 1;
+          }
+          return {
+            id: tabId,
+          };
+        }),
+      },
+    };
+
+    const { syncWindowFromTabGroup } = await import("../../apps/extension/src/lib/windowAutoUpdate");
+
+    await syncWindowFromTabGroup(10, "group-1");
+
+    expect(maxActiveUrlUpdates).toBe(2);
+    expect(testGlobal.browser.tabs.update).toHaveBeenCalledTimes(2);
+    expect(testGlobal.browser.tabs.update).toHaveBeenCalledWith(101, {
+      url: "https://one-updated.test",
+    });
+    expect(testGlobal.browser.tabs.update).toHaveBeenCalledWith(102, {
+      url: "https://two-updated.test",
+    });
+  });
+
+  it("serializes and retries pinned tab updates before continuing the apply", async () => {
+    const profileEvents: Array<Record<string, unknown>> = [];
+    const recordedEvents: Array<Record<string, unknown>> = [];
+    const desiredEntries = [
+      {
+        id: "entry-1",
+        url: "https://one.test",
+        pinned: true,
+      },
+      {
+        id: "entry-2",
+        url: "https://two.test",
+        pinned: true,
+      },
+    ];
+    const existingMappings = [
+      {
+        tabEntryId: "entry-1",
+        browserTabId: 101,
+        groupId: "group-1",
+      },
+      {
+        tabEntryId: "entry-2",
+        browserTabId: 102,
+        groupId: "group-1",
+      },
+    ];
+
+    const db = {
+      tabMappings: {
+        where: vi.fn(() => ({
+          equals: vi.fn(() => ({
+            toArray: vi.fn(async () => existingMappings),
+          })),
+        })),
+        bulkPut: vi.fn(async () => undefined),
+        bulkDelete: vi.fn(async () => undefined),
+      },
+      transaction: vi.fn(async (_mode: string, _table: unknown, run: () => Promise<void>) => run()),
+    };
+
+    vi.doMock("../../apps/extension/src/lib/browserTabs", () => ({
+      getTabNavigationUrl: (tab: { url?: string; pendingUrl?: string }) => tab.pendingUrl ?? tab.url,
+    }));
+    vi.doMock("../../apps/extension/src/lib/db", () => ({
+      db,
+      getTabEntriesForGroup: vi.fn(async () => desiredEntries),
+      getTabGroup: vi.fn(async () => ({
+        id: "group-1",
+        workspaceId: "workspace-1",
+      })),
+    }));
+    vi.doMock("../../apps/extension/src/lib/diagnostics", () => ({
+      profileExtensionDiagnosticStep: async (
+        event: {
+          onError?: (error: unknown) => Record<string, unknown>;
+          onSuccess?: (result: unknown) => Record<string, unknown>;
+        } & Record<string, unknown>,
+        run: () => Promise<unknown>
+      ) => {
+        try {
+          const result = await run();
+          const successFields = event.onSuccess?.(result) ?? {};
+          profileEvents.push({
+            ...event,
+            ...successFields,
+            counts: {
+              ...(event.counts as Record<string, number> | undefined),
+              ...((successFields.counts as Record<string, number> | undefined) ?? {}),
+            },
+            status: "success",
+          });
+          return result;
+        } catch (error) {
+          const errorFields = event.onError?.(error) ?? {};
+          profileEvents.push({
+            ...event,
+            ...errorFields,
+            counts: {
+              ...(event.counts as Record<string, number> | undefined),
+              ...((errorFields.counts as Record<string, number> | undefined) ?? {}),
+            },
+            status: "error",
+          });
+          throw error;
+        }
+      },
+      recordExtensionDiagnostic: vi.fn(async (event: Record<string, unknown>) => {
+        recordedEvents.push(event);
+      }),
+    }));
+
+    let activePinnedUpdates = 0;
+    let maxActivePinnedUpdates = 0;
+    let retriedTransientPinnedUpdate = false;
+    const testGlobal = globalThis as typeof globalThis & {
+      browser: {
+        runtime: {
+          getURL: ReturnType<typeof vi.fn>;
+        };
+        tabs: {
+          create: ReturnType<typeof vi.fn>;
+          move: ReturnType<typeof vi.fn>;
+          query: ReturnType<typeof vi.fn>;
+          remove: ReturnType<typeof vi.fn>;
+          update: ReturnType<typeof vi.fn>;
+        };
+      };
+    };
+
+    testGlobal.browser = {
+      runtime: {
+        getURL: vi.fn((path = "") => `chrome-extension://tabber/${path}`),
+      },
+      tabs: {
+        create: vi.fn(async () => {
+          throw new Error("Unexpected create");
+        }),
+        move: vi.fn(async () => undefined),
+        query: vi.fn(async () => [
+          {
+            id: 101,
+            index: 0,
+            url: "https://one.test",
+            pinned: false,
+          },
+          {
+            id: 102,
+            index: 1,
+            url: "https://two.test",
+            pinned: false,
+          },
+        ]),
+        remove: vi.fn(async () => undefined),
+        update: vi.fn(async (tabId: number, update: { url?: string; pinned?: boolean }) => {
+          if (update.pinned !== undefined) {
+            activePinnedUpdates += 1;
+            maxActivePinnedUpdates = Math.max(maxActivePinnedUpdates, activePinnedUpdates);
+            if (activePinnedUpdates > 1) {
+              activePinnedUpdates -= 1;
+              throw new Error("Tabs cannot be edited right now (user may be dragging a tab).");
+            }
+
+            await Promise.resolve();
+            activePinnedUpdates -= 1;
+            if (tabId === 101 && !retriedTransientPinnedUpdate) {
+              retriedTransientPinnedUpdate = true;
+              throw new Error("Tabs cannot be edited right now (user may be dragging a tab).");
+            }
+          }
+
+          return {
+            id: tabId,
+          };
+        }),
+      },
+    };
+
+    const { syncWindowFromTabGroup } = await import("../../apps/extension/src/lib/windowAutoUpdate");
+
+    await syncWindowFromTabGroup(10, "group-1");
+
+    expect(maxActivePinnedUpdates).toBe(1);
+    expect(retriedTransientPinnedUpdate).toBe(true);
+    expect(testGlobal.browser.tabs.update).toHaveBeenNthCalledWith(1, 101, {
+      pinned: true,
+    });
+    expect(testGlobal.browser.tabs.update).toHaveBeenNthCalledWith(2, 101, {
+      pinned: true,
+    });
+    expect(testGlobal.browser.tabs.update).toHaveBeenNthCalledWith(3, 102, {
+      pinned: true,
+    });
+    expect(profileEvents.find((event) => event.profileKey === "browser.tabs.update.apply-window")?.counts).toEqual({
+      requestedTabs: 2,
+      requestedChanges: 2,
+      updatedTabs: 2,
+      partialTabs: 0,
+      failedTabs: 0,
+      appliedChanges: 2,
+      failedChanges: 0,
+    });
+    expect(recordedEvents).toContainEqual(
+      expect.objectContaining({
+        operation: "apply.sync-window",
+        status: "success",
+      })
+    );
   });
 });

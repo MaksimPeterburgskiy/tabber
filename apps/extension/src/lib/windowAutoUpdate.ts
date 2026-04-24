@@ -6,6 +6,8 @@ import { planWindowApply } from "./windowApplyPlan";
 
 const APPLY_CREATE_CHUNK_SIZE = 20;
 const APPLY_CREATE_CHUNK_YIELD_MS = 0;
+const TAB_STRIP_EDIT_RETRY_ATTEMPTS = 5;
+const TAB_STRIP_EDIT_RETRY_DELAY_MS = 50;
 
 // Detect the transient Chrome error thrown while a tab strip is being modified (e.g., during drag).
 function isTabsCannotBeEditedError(error: unknown): boolean {
@@ -154,8 +156,27 @@ async function updateTabBestEffort(tabId: number, update: TabUpdateProperties): 
   }
 }
 
+async function updatePinnedTabBestEffort(tabId: number, pinned: boolean): Promise<boolean> {
+  for (let attempt = 1; attempt <= TAB_STRIP_EDIT_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      await browser.tabs.update(tabId, { pinned });
+      return true;
+    } catch (err) {
+      if (!isTabsCannotBeEditedError(err)) return false;
+      if (attempt === TAB_STRIP_EDIT_RETRY_ATTEMPTS) throw err;
+      await delayTabStripEditRetry();
+    }
+  }
+
+  return false;
+}
+
 function delayApplyChunk(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, APPLY_CREATE_CHUNK_YIELD_MS));
+}
+
+function delayTabStripEditRetry(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, TAB_STRIP_EDIT_RETRY_DELAY_MS));
 }
 
 /**
@@ -408,31 +429,27 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
       }),
     },
     async () => {
-      const updateResults = await Promise.all(
-        requestedTabUpdates.map(async (update) => {
-          const requestedChanges = (update.url !== undefined ? 1 : 0) + (update.pinned !== undefined ? 1 : 0);
-          if (requestedChanges === 0) {
-            return {
-              requestedChanges: 0,
-              appliedChanges: 0,
-            };
-          }
+      const updateResults = requestedTabUpdates.map((update) => ({
+        requestedChanges: (update.url !== undefined ? 1 : 0) + (update.pinned !== undefined ? 1 : 0),
+        appliedChanges: 0,
+      }));
 
-          const tabId = update.tabId;
-          let appliedTabChanges = 0;
-          if (update.url !== undefined && (await updateTabBestEffort(tabId, { url: update.url }))) {
-            appliedTabChanges += 1;
+      await Promise.all(
+        requestedTabUpdates.map(async (update, index) => {
+          if (update.url === undefined) return;
+          if (await updateTabBestEffort(update.tabId, { url: update.url })) {
+            updateResults[index].appliedChanges += 1;
           }
-          if (update.pinned !== undefined && (await updateTabBestEffort(tabId, { pinned: update.pinned }))) {
-            appliedTabChanges += 1;
-          }
-
-          return {
-            requestedChanges,
-            appliedChanges: appliedTabChanges,
-          };
         })
       );
+
+      for (let index = 0; index < requestedTabUpdates.length; index += 1) {
+        const update = requestedTabUpdates[index];
+        if (update.pinned === undefined) continue;
+        if (await updatePinnedTabBestEffort(update.tabId, update.pinned)) {
+          updateResults[index].appliedChanges += 1;
+        }
+      }
 
       let updatedTabs = 0;
       let partialTabs = 0;

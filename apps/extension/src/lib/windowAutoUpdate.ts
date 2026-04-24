@@ -4,6 +4,9 @@ import { db, getTabEntriesForGroup, getTabGroup } from "./db";
 import { profileExtensionDiagnosticStep, recordExtensionDiagnostic } from "./diagnostics";
 import { planWindowApply } from "./windowApplyPlan";
 
+const APPLY_CREATE_CHUNK_SIZE = 20;
+const APPLY_CREATE_CHUNK_YIELD_MS = 0;
+
 // Detect the transient Chrome error thrown while a tab strip is being modified (e.g., during drag).
 function isTabsCannotBeEditedError(error: unknown): boolean {
   const message = String(error);
@@ -151,6 +154,10 @@ async function updateTabBestEffort(tabId: number, update: TabUpdateProperties): 
   }
 }
 
+function delayApplyChunk(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, APPLY_CREATE_CHUNK_YIELD_MS));
+}
+
 /**
  * Applies the stored tab group state onto an existing browser window.
  *
@@ -199,6 +206,11 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     },
     () => browser.tabs.query({ windowId: browserWindowId })
   );
+  const tabById = new Map<number, Browser.tabs.Tab>();
+  for (const tab of initialTabs) {
+    if (tab.id !== undefined) tabById.set(tab.id, tab);
+  }
+
   const initialSyncableTabs = initialTabs
     .filter((t) => t.id !== undefined && isSyncableUrl(getTabNavigationUrl(t)))
     .slice()
@@ -238,6 +250,29 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
   });
 
   const assignedTabIdByEntryId = new Map(plan.assignedTabIdByEntryId);
+  const createEntriesById = new Map(plan.createEntries.map((entry) => [entry.id, entry]));
+
+  if (plan.noOp) {
+    await recordExtensionDiagnostic({
+      operation: "apply.sync-window",
+      status: "success",
+      durationMs: elapsedHighResMs(startedAt),
+      ids: {
+        windowId: browserWindowId,
+        groupId,
+        workspaceId: group.workspaceId,
+      },
+      counts: {
+        creates: 0,
+        removes: 0,
+        updates: 0,
+        moves: 0,
+        mappingRepairs: 0,
+      },
+      noOp: true,
+    });
+    return;
+  }
 
   await profileExtensionDiagnosticStep(
     {
@@ -250,11 +285,14 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
       },
       counts: {
         requestedCreates: plan.createEntries.length,
+        createChunkSize: APPLY_CREATE_CHUNK_SIZE,
       },
       onSuccess: (result) => ({
         counts: {
           createdTabs: result.createdTabs,
           missingIds: result.missingIds,
+          createChunks: result.createChunks,
+          yieldedCreateChunks: result.yieldedCreateChunks,
         },
         noOp: plan.createEntries.length === 0,
       }),
@@ -262,22 +300,38 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     async () => {
       let createdTabs = 0;
       let missingIds = 0;
-      for (const entry of plan.createEntries) {
-        const created = await browser.tabs.create({
-          windowId: browserWindowId,
-          url: entry.url,
-          active: false,
-        });
-        if (created.id === undefined) {
-          missingIds += 1;
-          continue;
+
+      const createChunks = Math.ceil(plan.createEntries.length / APPLY_CREATE_CHUNK_SIZE);
+      let yieldedCreateChunks = 0;
+      for (let chunkStart = 0; chunkStart < plan.createEntries.length; chunkStart += APPLY_CREATE_CHUNK_SIZE) {
+        const chunk = plan.createEntries.slice(chunkStart, chunkStart + APPLY_CREATE_CHUNK_SIZE);
+
+        for (const entry of chunk) {
+          const created = await browser.tabs.create({
+            windowId: browserWindowId,
+            url: entry.url,
+            active: false,
+            pinned: entry.pinned,
+          });
+          if (created.id === undefined) {
+            missingIds += 1;
+            continue;
+          }
+          createdTabs += 1;
+          assignedTabIdByEntryId.set(entry.id, created.id);
+          tabById.set(created.id, created);
         }
-        createdTabs += 1;
-        assignedTabIdByEntryId.set(entry.id, created.id);
+
+        if (chunkStart + APPLY_CREATE_CHUNK_SIZE < plan.createEntries.length) {
+          yieldedCreateChunks += 1;
+          await delayApplyChunk();
+        }
       }
       return {
         createdTabs,
         missingIds,
+        createChunks,
+        yieldedCreateChunks,
       };
     }
   );
@@ -306,49 +360,25 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     () => removeTabsBestEffort(plan.toRemoveTabIds)
   );
 
-  // Refresh after create/remove before pin/url/order operations.
-  const afterCreateTabs = await profileExtensionDiagnosticStep(
-    {
-      operation: "browser.tabs.query",
-      profileKey: "browser.tabs.query.apply.after-create-remove",
-      ids: {
-        windowId: browserWindowId,
-        groupId,
-        workspaceId: group.workspaceId,
-      },
-      onSuccess: (tabs) => ({
-        counts: {
-          rows: tabs.length,
-        },
-      }),
-    },
-    () => browser.tabs.query({ windowId: browserWindowId })
-  );
-  const tabById = new Map<number, Browser.tabs.Tab>();
-  for (const t of afterCreateTabs) {
-    if (t.id !== undefined) tabById.set(t.id, t);
+  const requestedTabUpdatesByTabId = new Map<number, { tabId: number; url?: string; pinned?: boolean }>();
+  for (const update of plan.updates) {
+    if (!tabById.has(update.tabId)) continue;
+    requestedTabUpdatesByTabId.set(update.tabId, { ...update });
   }
+  for (const entry of desiredEntries) {
+    if (!createEntriesById.has(entry.id) || !entry.pinned) continue;
 
-  const requestedTabUpdates = desiredEntries
-    .map((entry) => {
-      const tabId = assignedTabIdByEntryId.get(entry.id);
-      if (tabId === undefined) return null;
+    const tabId = assignedTabIdByEntryId.get(entry.id);
+    if (tabId === undefined) continue;
 
-      const tab = tabById.get(tabId);
-      if (!tab) return null;
+    const tab = tabById.get(tabId);
+    if (!tab || tab.pinned === entry.pinned) continue;
 
-      const nextUpdate: { tabId: number; url?: string; pinned?: boolean } = { tabId };
-      const currentUrl = getTabNavigationUrl(tab);
-      if (currentUrl !== entry.url) {
-        nextUpdate.url = entry.url;
-      }
-      if (tab.pinned !== entry.pinned) {
-        nextUpdate.pinned = entry.pinned;
-      }
-
-      return nextUpdate.url !== undefined || nextUpdate.pinned !== undefined ? nextUpdate : null;
-    })
-    .filter((update): update is { tabId: number; url?: string; pinned?: boolean } => update !== null);
+    const existing = requestedTabUpdatesByTabId.get(tabId) ?? { tabId };
+    existing.pinned = entry.pinned;
+    requestedTabUpdatesByTabId.set(tabId, existing);
+  }
+  const requestedTabUpdates = Array.from(requestedTabUpdatesByTabId.values());
 
   await profileExtensionDiagnosticStep(
     {
@@ -378,29 +408,45 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
       }),
     },
     async () => {
+      const updateResults = await Promise.all(
+        requestedTabUpdates.map(async (update) => {
+          const requestedChanges = (update.url !== undefined ? 1 : 0) + (update.pinned !== undefined ? 1 : 0);
+          if (requestedChanges === 0) {
+            return {
+              requestedChanges: 0,
+              appliedChanges: 0,
+            };
+          }
+
+          const tabId = update.tabId;
+          let appliedTabChanges = 0;
+          if (update.url !== undefined && (await updateTabBestEffort(tabId, { url: update.url }))) {
+            appliedTabChanges += 1;
+          }
+          if (update.pinned !== undefined && (await updateTabBestEffort(tabId, { pinned: update.pinned }))) {
+            appliedTabChanges += 1;
+          }
+
+          return {
+            requestedChanges,
+            appliedChanges: appliedTabChanges,
+          };
+        })
+      );
+
       let updatedTabs = 0;
       let partialTabs = 0;
       let failedTabs = 0;
       let appliedChanges = 0;
       let failedChanges = 0;
 
-      for (const update of requestedTabUpdates) {
-        const requestedChanges = (update.url !== undefined ? 1 : 0) + (update.pinned !== undefined ? 1 : 0);
-        if (requestedChanges === 0) continue;
+      for (const result of updateResults) {
+        if (result.requestedChanges === 0) continue;
 
-        const tabId = update.tabId;
-        let appliedTabChanges = 0;
-        if (update.url !== undefined && (await updateTabBestEffort(tabId, { url: update.url }))) {
-          appliedTabChanges += 1;
-        }
-        if (update.pinned !== undefined && (await updateTabBestEffort(tabId, { pinned: update.pinned }))) {
-          appliedTabChanges += 1;
-        }
-
-        appliedChanges += appliedTabChanges;
-        failedChanges += requestedChanges - appliedTabChanges;
-        if (appliedTabChanges === requestedChanges) updatedTabs += 1;
-        else if (appliedTabChanges === 0) failedTabs += 1;
+        appliedChanges += result.appliedChanges;
+        failedChanges += result.requestedChanges - result.appliedChanges;
+        if (result.appliedChanges === result.requestedChanges) updatedTabs += 1;
+        else if (result.appliedChanges === 0) failedTabs += 1;
         else partialTabs += 1;
       }
 
@@ -414,26 +460,8 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
     }
   );
 
-  // Refresh after pinning, since pinned/unpinned affects index constraints.
-  const afterPinTabs = await profileExtensionDiagnosticStep(
-    {
-      operation: "browser.tabs.query",
-      profileKey: "browser.tabs.query.apply.after-update",
-      ids: {
-        windowId: browserWindowId,
-        groupId,
-        workspaceId: group.workspaceId,
-      },
-      onSuccess: (tabs) => ({
-        counts: {
-          rows: tabs.length,
-        },
-      }),
-    },
-    () => browser.tabs.query({ windowId: browserWindowId })
-  );
   const assignedTabIds = new Set(assignedTabIdByEntryId.values());
-  const pinnedNonSyncableCount = afterPinTabs.filter(
+  const pinnedNonSyncableCount = initialTabs.filter(
     (t) => t.id !== undefined && t.pinned && !isSyncableUrl(getTabNavigationUrl(t)) && !assignedTabIds.has(t.id)
   ).length;
 
@@ -492,16 +520,14 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
   );
 
   // Persist/repair local mappings for future incremental updates.
-  const mappingPuts = desiredEntries
+  const createdMappingPuts = plan.createEntries
     .map((entry) => {
       const browserTabId = assignedTabIdByEntryId.get(entry.id);
-      if (browserTabId === undefined) return null;
-      return { tabEntryId: entry.id, browserTabId, groupId };
+      return browserTabId === undefined ? null : { tabEntryId: entry.id, browserTabId, groupId };
     })
-    .filter((m): m is { tabEntryId: string; browserTabId: number; groupId: string } => m !== null);
-
-  const desiredEntryIdSet = new Set(desiredEntries.map((t) => t.id));
-  const mappingDeletes = existingMappings.filter((m) => !desiredEntryIdSet.has(m.tabEntryId)).map((m) => m.tabEntryId);
+    .filter((mapping): mapping is { tabEntryId: string; browserTabId: number; groupId: string } => mapping !== null);
+  const mappingPuts = [...plan.mappingPuts, ...createdMappingPuts];
+  const mappingDeletes = plan.mappingDeletes;
 
   await profileExtensionDiagnosticStep(
     {

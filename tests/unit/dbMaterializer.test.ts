@@ -25,6 +25,7 @@ import {
   updateWorkspace,
   waitForMaterializerIdleForTests,
 } from "../../apps/extension/src/lib/db";
+import { subscribeDbInvalidated } from "../../apps/extension/src/lib/dbBroadcast";
 import { recordExtensionDiagnostic } from "../../apps/extension/src/lib/diagnostics";
 import { getRootDocHandle, getWorkspaceDocHandle } from "../../apps/extension/src/lib/yjs";
 
@@ -336,6 +337,57 @@ describe("db incremental materializer", () => {
       incrementalPass: 1,
       fullPass: 0,
     });
+  });
+
+  it("emits the same materialization id through runtime and broadcast notifications", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Materialization Token",
+      groupCount: 1,
+      tabsPerGroup: 2,
+    });
+    const [groupId] = fixture.groupIds;
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const tabsBefore = await getTabEntriesForGroup(groupId);
+    const editedTab = tabsBefore[0];
+    const { yTabs } = await getWorkspaceTypes(fixture.workspaceId);
+    const editedTabDoc = yTabs.get(editedTab.id);
+    expect(editedTabDoc).toBeDefined();
+
+    const broadcastMessages: Array<{ materializationId?: string }> = [];
+    const unsubscribe = subscribeDbInvalidated((message) => {
+      if (message.scope === "workspace" && message.workspaceId === fixture.workspaceId) {
+        broadcastMessages.push(message);
+      }
+    });
+
+    const browserMock = (globalThis as typeof globalThis & { browser: ReturnType<typeof createMockBrowser> }).browser;
+    browserMock.runtime.sendMessage.mockClear();
+
+    try {
+      const workspaceHandle = await getWorkspaceDocHandle(fixture.workspaceId);
+      workspaceHandle.doc.transact(() => {
+        yTabs.set(editedTab.id, {
+          ...editedTabDoc!,
+          title: "tokenized edit",
+          updatedAt:
+            typeof editedTabDoc!.updatedAt === "number" ? editedTabDoc!.updatedAt + 1 : Date.now(),
+        });
+      });
+
+      await waitForMaterializerIdleForTests();
+    } finally {
+      unsubscribe();
+    }
+
+    const runtimeMessages = browserMock.runtime.sendMessage.mock.calls
+      .map(([message]) => message as { scope?: string; workspaceId?: string; materializationId?: string })
+      .filter((message) => message.scope === "workspace" && message.workspaceId === fixture.workspaceId);
+
+    expect(broadcastMessages.at(-1)?.materializationId).toMatch(/^workspace:/);
+    expect(runtimeMessages.at(-1)?.materializationId).toBe(broadcastMessages.at(-1)?.materializationId);
   });
 
   it("updates root workspace metadata without rematerializing workspace docs", async () => {

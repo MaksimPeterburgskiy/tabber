@@ -72,13 +72,15 @@ type DbMaterializedMessage = {
   scope: "root" | "workspace";
   workspaceId?: string;
   cause?: TabberDocUpdateCause;
+  materializationId?: string;
   at: number;
 };
 
 function notifyDbMaterialized(
   scope: DbMaterializedMessage["scope"],
   workspaceId?: string,
-  cause?: TabberDocUpdateCause
+  cause?: TabberDocUpdateCause,
+  materializationId?: string
 ): void {
   try {
     void browser.runtime
@@ -87,6 +89,7 @@ function notifyDbMaterialized(
         scope,
         workspaceId,
         cause,
+        materializationId,
         at: Date.now(),
       } satisfies DbMaterializedMessage)
       .catch(() => undefined);
@@ -747,8 +750,9 @@ async function materializeRootRowsOnce(
   const deletedWorkspaceRows = await cleanupLocalStateForDeletedWorkspaces(deletedWorkspaceIds);
   rowsDeleted += deletedWorkspaceRows.deletedGroups + deletedWorkspaceRows.deletedTabs;
 
-  broadcastDbInvalidated({ scope: "root", cause });
-  notifyDbMaterialized("root", undefined, cause);
+  const materializationId = `root:${context.generation}:${context.pass}`;
+  broadcastDbInvalidated({ scope: "root", cause, materializationId });
+  notifyDbMaterialized("root", undefined, cause, materializationId);
 
   await recordExtensionDiagnostic({
     operation: "materialize.root",
@@ -1089,8 +1093,9 @@ async function materializeWorkspaceRowsOnce(
     groupWorkspaceCache.delete(groupId);
   }
 
-  broadcastDbInvalidated({ scope: "workspace", workspaceId, cause });
-  notifyDbMaterialized("workspace", workspaceId, cause);
+  const materializationId = `workspace:${workspaceId}:${context.generation}:${context.pass}`;
+  broadcastDbInvalidated({ scope: "workspace", workspaceId, cause, materializationId });
+  notifyDbMaterialized("workspace", workspaceId, cause, materializationId);
 
   const fullPass = invalidation.rematerializeGroups && invalidation.rematerializeAllTabs;
   await recordExtensionDiagnostic({

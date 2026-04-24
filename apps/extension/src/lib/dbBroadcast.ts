@@ -5,6 +5,7 @@ type DbInvalidatedMessage = {
   scope: "root" | "workspace";
   workspaceId?: string;
   cause?: TabberDocUpdateCause;
+  materializationId?: string;
   at: number;
 };
 

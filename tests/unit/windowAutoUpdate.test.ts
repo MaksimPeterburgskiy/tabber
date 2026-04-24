@@ -239,8 +239,11 @@ describe("windowAutoUpdate diagnostics", () => {
     const createEvent = profileEvents.find((event) => event.profileKey === "browser.tabs.create.apply-window");
     expect(createEvent?.counts).toEqual({
       requestedCreates: 1,
+      createChunkSize: 20,
       createdTabs: 1,
       missingIds: 0,
+      createChunks: 1,
+      yieldedCreateChunks: 0,
     });
 
     const removeEvent = profileEvents.find((event) => event.profileKey === "browser.tabs.remove.apply-window");
@@ -276,6 +279,112 @@ describe("windowAutoUpdate diagnostics", () => {
       expect.objectContaining({
         operation: "apply.sync-window",
         status: "success",
+      })
+    );
+    expect(testGlobal.browser.tabs.query).toHaveBeenCalledTimes(1);
+  });
+
+  it("short-circuits a true no-op apply after planning", async () => {
+    const recordedEvents: Array<Record<string, unknown>> = [];
+    const desiredEntries = [
+      {
+        id: "entry-1",
+        url: "https://one.test",
+        pinned: false,
+      },
+    ];
+    const existingMappings = [
+      {
+        tabEntryId: "entry-1",
+        browserTabId: 101,
+        groupId: "group-1",
+      },
+    ];
+
+    const db = {
+      tabMappings: {
+        where: vi.fn(() => ({
+          equals: vi.fn(() => ({
+            toArray: vi.fn(async () => existingMappings),
+          })),
+        })),
+        bulkPut: vi.fn(async () => undefined),
+        bulkDelete: vi.fn(async () => undefined),
+      },
+      transaction: vi.fn(async (_mode: string, _table: unknown, run: () => Promise<void>) => run()),
+    };
+
+    vi.doMock("../../apps/extension/src/lib/browserTabs", () => ({
+      getTabNavigationUrl: (tab: { url?: string; pendingUrl?: string }) => tab.url ?? tab.pendingUrl,
+    }));
+    vi.doMock("../../apps/extension/src/lib/db", () => ({
+      db,
+      getTabEntriesForGroup: vi.fn(async () => desiredEntries),
+      getTabGroup: vi.fn(async () => ({
+        id: "group-1",
+        workspaceId: "workspace-1",
+      })),
+    }));
+    vi.doMock("../../apps/extension/src/lib/diagnostics", () => ({
+      profileExtensionDiagnosticStep: async (_event: Record<string, unknown>, run: () => Promise<unknown>) => run(),
+      recordExtensionDiagnostic: vi.fn(async (event: Record<string, unknown>) => {
+        recordedEvents.push(event);
+      }),
+    }));
+
+    const testGlobal = globalThis as typeof globalThis & {
+      browser: {
+        runtime: {
+          getURL: ReturnType<typeof vi.fn>;
+        };
+        tabs: {
+          create: ReturnType<typeof vi.fn>;
+          move: ReturnType<typeof vi.fn>;
+          query: ReturnType<typeof vi.fn>;
+          remove: ReturnType<typeof vi.fn>;
+          update: ReturnType<typeof vi.fn>;
+        };
+      };
+    };
+
+    testGlobal.browser = {
+      runtime: {
+        getURL: vi.fn((path = "") => `chrome-extension://tabber/${path}`),
+      },
+      tabs: {
+        create: vi.fn(async () => {
+          throw new Error("Unexpected create");
+        }),
+        move: vi.fn(async () => undefined),
+        query: vi.fn(async () => [
+          {
+            id: 101,
+            index: 0,
+            url: "https://one.test",
+            pinned: false,
+          },
+        ]),
+        remove: vi.fn(async () => undefined),
+        update: vi.fn(async (tabId: number) => ({
+          id: tabId,
+        })),
+      },
+    };
+
+    const { syncWindowFromTabGroup } = await import("../../apps/extension/src/lib/windowAutoUpdate");
+
+    await syncWindowFromTabGroup(10, "group-1");
+
+    expect(testGlobal.browser.tabs.query).toHaveBeenCalledTimes(1);
+    expect(testGlobal.browser.tabs.create).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.remove).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.update).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.move).not.toHaveBeenCalled();
+    expect(db.transaction).not.toHaveBeenCalled();
+    expect(recordedEvents).toContainEqual(
+      expect.objectContaining({
+        operation: "apply.sync-window",
+        noOp: true,
       })
     );
   });
@@ -749,9 +858,7 @@ describe("windowAutoUpdate diagnostics", () => {
       url: "https://one-updated.test",
     });
     expect(testGlobal.browser.tabs.move).not.toHaveBeenCalled();
-    expect(db.tabMappings.bulkPut).toHaveBeenCalledWith([
-      { tabEntryId: "entry-1", browserTabId: 55, groupId: "group-1" },
-    ]);
+    expect(db.tabMappings.bulkPut).not.toHaveBeenCalled();
   });
 
   it("moves a retained blank replacement tab into the desired order", async () => {

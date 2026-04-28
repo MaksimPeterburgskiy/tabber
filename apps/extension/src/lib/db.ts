@@ -3034,15 +3034,8 @@ export async function pruneWorkspaceVisitsRetention(params: {
   force?: boolean;
 } = {}): Promise<void> {
   const timestamp = params.now ?? Date.now();
-  if (
-    !params.force &&
-    workspaceVisitPrunePromise &&
-    timestamp - lastWorkspaceVisitPruneStartedAt < HISTORY_RETENTION_PRUNE_MIN_INTERVAL_MS
-  ) {
-    await workspaceVisitPrunePromise;
-    return;
-  }
   if (!params.force && timestamp - lastWorkspaceVisitPruneStartedAt < HISTORY_RETENTION_PRUNE_MIN_INTERVAL_MS) {
+    if (workspaceVisitPrunePromise) await workspaceVisitPrunePromise;
     return;
   }
 
@@ -3327,9 +3320,8 @@ export async function getWorkspaceStatsByWorkspaceIds(workspaceIds: string[]): P
 
   for (const group of groups) {
     groupWorkspaceIds.set(group.id, group.workspaceId);
-    const current = stats.get(group.workspaceId) ?? { groupCount: 0, tabCount: 0 };
-    current.groupCount += 1;
-    stats.set(group.workspaceId, current);
+    const current = stats.get(group.workspaceId);
+    if (current) current.groupCount += 1;
   }
 
   if (groupIds.length === 0) return stats;
@@ -3340,9 +3332,8 @@ export async function getWorkspaceStatsByWorkspaceIds(workspaceIds: string[]): P
     .each((tab) => {
       const workspaceId = groupWorkspaceIds.get(tab.groupId);
       if (!workspaceId) return;
-      const current = stats.get(workspaceId) ?? { groupCount: 0, tabCount: 0 };
-      current.tabCount += 1;
-      stats.set(workspaceId, current);
+      const current = stats.get(workspaceId);
+      if (current) current.tabCount += 1;
     });
 
   return stats;

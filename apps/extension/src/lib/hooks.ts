@@ -14,6 +14,7 @@ import {
   getTabEntriesForGroup,
   getTabGroupsForWorkspace,
   getWorkspaceStats,
+  getWorkspaceStatsByWorkspaceIds,
   type TabGroupRecord,
   type WorkspaceRecord,
 } from "./db";
@@ -128,12 +129,11 @@ export function useWorkspacesWithStats() {
   return useLiveQuery(async () => {
     if (!workspaces) return undefined;
 
-    const results = await Promise.all(
-      workspaces.map(async (workspace) => {
-        const stats = await getWorkspaceStats(workspace.id);
-        return { ...workspace, ...stats };
-      })
-    );
+    const statsByWorkspaceId = await getWorkspaceStatsByWorkspaceIds(workspaces.map((workspace) => workspace.id));
+    const results = workspaces.map((workspace) => {
+      const stats = statsByWorkspaceId.get(workspace.id) ?? { groupCount: 0, tabCount: 0 };
+      return { ...workspace, ...stats };
+    });
 
     return results;
   }, [workspaces, tick]);

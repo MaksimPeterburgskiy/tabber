@@ -536,6 +536,7 @@ Status note: Phase 4C Steps 1-2 are already implemented enough to use as the bas
   - Acceptance target: large restores should avoid runaway API churn, keep the browser responsive, and converge without repeated full apply passes.
 
 - Step 6: Fix Dexie hot paths revealed by profiling
+  - Status note: implemented. Added parent/order compound indexes for workspace groups, group tabs, and workspace history; moved common ordered reads to indexed ranges; batched workspace stats; and moved history-retention pruning off the critical visit write transaction.
   - Find hot-path `Table.filter` and `.sortBy("position")` calls in sync/materializer/UI flows.
   - Replace only the expensive ones with indexed queries first.
   - Likely indexes/query changes to add:

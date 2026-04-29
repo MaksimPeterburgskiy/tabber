@@ -1,9 +1,15 @@
 import type { TabberDocUpdateCause } from "./yjs";
 
-type DbInvalidatedMessage = {
+export type DbInvalidatedScope = "root" | "workspace" | "group" | "tab" | "history" | "settings";
+
+export type DbInvalidatedMessage = {
   type: "tabber:db-invalidated";
-  scope: "root" | "workspace";
+  scope: DbInvalidatedScope;
   workspaceId?: string;
+  groupId?: string;
+  tabEntryId?: string;
+  affectedGroupIds?: string[];
+  affectedTabEntryIds?: string[];
   cause?: TabberDocUpdateCause;
   materializationId?: string;
   at: number;
@@ -52,7 +58,16 @@ export function subscribeDbInvalidated(handler: (message: DbInvalidatedMessage) 
     if (!data || typeof data !== "object") return;
     const msg = data as Partial<DbInvalidatedMessage>;
     if (msg.type !== "tabber:db-invalidated") return;
-    if (msg.scope !== "root" && msg.scope !== "workspace") return;
+    if (
+      msg.scope !== "root" &&
+      msg.scope !== "workspace" &&
+      msg.scope !== "group" &&
+      msg.scope !== "tab" &&
+      msg.scope !== "history" &&
+      msg.scope !== "settings"
+    ) {
+      return;
+    }
     handler(msg as DbInvalidatedMessage);
   };
 

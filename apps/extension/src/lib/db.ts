@@ -324,6 +324,7 @@ export async function updateAppSettings(updates: Partial<AppSettings>): Promise<
   });
 
   settingsCache = { settings: next, fetchedAt: Date.now() };
+  broadcastDbInvalidated({ scope: "settings" });
   return next;
 }
 
@@ -335,6 +336,7 @@ export async function resetAppSettings(): Promise<AppSettings> {
     updatedAt: now(),
   });
   settingsCache = { settings: DEFAULT_SETTINGS, fetchedAt: Date.now() };
+  broadcastDbInvalidated({ scope: "settings" });
   return DEFAULT_SETTINGS;
 }
 
@@ -1121,8 +1123,21 @@ async function materializeWorkspaceRowsOnce(
     groupWorkspaceCache.delete(groupId);
   }
 
+  const affectedGroupIds = uniqueIds([
+    ...targetTabGroupIds,
+    ...deletedGroupIds,
+    ...(invalidation.rematerializeGroups ? orderedGroups.map((group) => group.id) : []),
+  ]);
+  const affectedTabEntryIds = invalidation.rematerializeAllTabs ? [] : uniqueIds(invalidation.dirtyTabEntryIds);
   const materializationId = `workspace:${workspaceId}:${context.generation}:${context.pass}`;
-  broadcastDbInvalidated({ scope: "workspace", workspaceId, cause, materializationId });
+  broadcastDbInvalidated({
+    scope: "workspace",
+    workspaceId,
+    affectedGroupIds,
+    affectedTabEntryIds,
+    cause,
+    materializationId,
+  });
   notifyDbMaterialized("workspace", workspaceId, cause, materializationId);
 
   const fullPass = invalidation.rematerializeGroups && invalidation.rematerializeAllTabs;
@@ -1957,6 +1972,22 @@ export async function getTabEntriesForGroup(groupId: string): Promise<TabEntry[]
     .toArray();
 }
 
+export async function getTabEntriesForGroups(groupIds: string[]): Promise<Record<string, TabEntry[]>> {
+  const uniqueGroupIds = uniqueIds(groupIds);
+  if (uniqueGroupIds.length === 0) return {};
+
+  const entriesByGroup = await Promise.all(
+    uniqueGroupIds.map(async (groupId) => {
+      const entries = await db.tabEntries
+        .where("[groupId+position]")
+        .between([groupId, Dexie.minKey], [groupId, Dexie.maxKey])
+        .toArray();
+      return [groupId, entries] as const;
+    })
+  );
+  return Object.fromEntries(entriesByGroup);
+}
+
 export async function updateTabEntry(
   id: string,
   updates: Partial<Omit<TabEntry, "id" | "createdAt">>
@@ -2013,10 +2044,21 @@ export async function setWindowMapping(
 
     await db.windowMappings.put({ groupId, browserWindowId, isLinked });
   });
+  broadcastDbInvalidated({
+    scope: "group",
+    groupId,
+  });
 }
 
 export async function getWindowMapping(groupId: string): Promise<WindowMapping | undefined> {
   return db.windowMappings.get(groupId);
+}
+
+export async function getWindowMappingsForGroups(groupIds: string[]): Promise<Record<string, WindowMapping>> {
+  const uniqueGroupIds = uniqueIds(groupIds);
+  if (uniqueGroupIds.length === 0) return {};
+  const mappings = await db.windowMappings.where("groupId").anyOf(uniqueGroupIds).toArray();
+  return Object.fromEntries(mappings.map((mapping) => [mapping.groupId, mapping]));
 }
 
 export async function getWindowMappingByBrowserId(
@@ -2077,6 +2119,10 @@ export async function getWindowMappingByBrowserId(
 
 export async function removeWindowMapping(groupId: string): Promise<void> {
   await db.windowMappings.delete(groupId);
+  broadcastDbInvalidated({
+    scope: "group",
+    groupId,
+  });
 }
 
 export async function setTabMapping(
@@ -2500,6 +2546,10 @@ export async function unlinkWindowByBrowserId(browserWindowId: number): Promise<
     if (session) {
       await db.sessions.update(session.id, { linkedGroupId: undefined });
     }
+  });
+  broadcastDbInvalidated({
+    scope: "workspace",
+    affectedGroupIds: groupIds,
   });
 }
 
@@ -3107,6 +3157,12 @@ export async function recordWorkspaceVisit(params: {
     }
   });
 
+  broadcastDbInvalidated({
+    scope: "history",
+    workspaceId: params.workspaceId,
+    groupId: params.lastGroupId,
+  });
+
   scheduleWorkspaceVisitsRetentionPrune({ retentionDays, now: timestamp });
 }
 
@@ -3196,6 +3252,11 @@ export async function createTabGroupSnapshot(params: {
   };
 
   await db.tabGroupSnapshots.add(snapshot);
+  broadcastDbInvalidated({
+    scope: "group",
+    workspaceId: group.workspaceId,
+    groupId: group.id,
+  });
   return snapshot;
 }
 
@@ -3221,8 +3282,29 @@ export async function getTabGroupSnapshots(groupId: string, limit = 25): Promise
     .toArray();
 }
 
+export async function countTabGroupSnapshotsBatch(groupIds: string[]): Promise<Record<string, number>> {
+  const uniqueGroupIds = uniqueIds(groupIds);
+  if (uniqueGroupIds.length === 0) return {};
+
+  const counts = await Promise.all(
+    uniqueGroupIds.map(async (groupId) => {
+      const count = await db.tabGroupSnapshots.where("groupId").equals(groupId).count();
+      return [groupId, count] as const;
+    })
+  );
+  return Object.fromEntries(counts);
+}
+
 export async function deleteTabGroupSnapshot(snapshotId: string): Promise<void> {
+  const snapshot = await db.tabGroupSnapshots.get(snapshotId);
   await db.tabGroupSnapshots.delete(snapshotId);
+  if (snapshot) {
+    broadcastDbInvalidated({
+      scope: "group",
+      workspaceId: snapshot.workspaceId,
+      groupId: snapshot.groupId,
+    });
+  }
 }
 
 export async function restoreTabGroupFromSnapshot(params: {
@@ -3317,7 +3399,6 @@ export async function getWorkspaceStatsByWorkspaceIds(workspaceIds: string[]): P
   const groups = await db.tabGroups.where("workspaceId").anyOf(uniqueWorkspaceIds).toArray();
   const groupIds = groups.map((group) => group.id);
   const groupWorkspaceIds = new Map<string, string>();
-
   for (const group of groups) {
     groupWorkspaceIds.set(group.id, group.workspaceId);
     const current = stats.get(group.workspaceId);
@@ -3337,6 +3418,19 @@ export async function getWorkspaceStatsByWorkspaceIds(workspaceIds: string[]): P
     });
 
   return stats;
+}
+
+export async function getWorkspaceStatsBatch(workspaceIds: string[]): Promise<
+  Record<
+    string,
+    {
+      groupCount: number;
+      tabCount: number;
+    }
+  >
+> {
+  const statsByWorkspaceId = await getWorkspaceStatsByWorkspaceIds(workspaceIds);
+  return Object.fromEntries(statsByWorkspaceId.entries());
 }
 
 export function getMaterializerDebugState(): {

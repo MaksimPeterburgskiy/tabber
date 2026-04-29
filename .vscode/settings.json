@@ -1,9 +1,4 @@
 {
-    "cSpell.enabledLanguageIds": [
-        "COBOL",
-        "ACUCOBOL"
-    ],
-    "djlint.showInstallError": false,
     "files.exclude": {
         "**/.turbo": true,
         "**/node_modules": true,

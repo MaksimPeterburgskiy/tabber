@@ -335,6 +335,7 @@ describe("extension diagnostics", () => {
           },
         ],
         profileVersion: 1,
+        profileStateVersion: 1,
         profiles: {
           "sync.bootstrap": {
             profileKey: "sync.bootstrap",
@@ -372,9 +373,11 @@ describe("extension diagnostics", () => {
     expect(browser.storage.local.set).toHaveBeenCalledOnce();
     const snapshot = writtenSnapshot?.["tabber:diagnostics"] as {
       profileVersion: number;
+      profileStateVersion: number;
       profiles: Record<string, { samples: number; statuses: Record<string, number>; durationMs?: { count: number } }>;
     };
     expect(snapshot.profileVersion).toBe(1);
+    expect(snapshot.profileStateVersion).toBe(1);
     expect(snapshot.profiles["sync.bootstrap"]?.samples).toBe(41);
     expect(snapshot.profiles["sync.bootstrap"]?.statuses).toEqual({ success: 40, error: 1 });
     expect(snapshot.profiles["sync.bootstrap"]?.durationMs?.count).toBe(41);

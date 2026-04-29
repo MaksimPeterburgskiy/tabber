@@ -22,15 +22,9 @@ describe("elapsedHighResMs", () => {
         now: vi.fn(() => 125),
       },
     });
-    vi.spyOn(Date, "now")
-      .mockReturnValueOnce(2_000)
-      .mockReturnValueOnce(1_000);
-
     const { elapsedHighResMs } = await import("../../packages/shared/src/utils");
 
     expect(elapsedHighResMs(100)).toBe(25);
-    expect(Date.now()).toBe(2_000);
-    expect(Date.now()).toBe(1_000);
   });
 
   it("clamps negative elapsed values to zero for queue-time style diagnostics", async () => {

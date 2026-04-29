@@ -20,7 +20,7 @@ describe("server Yjs append-log persistence", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
-    await fs.rm(tempDir, { recursive: true, force: true });
+    await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
   });
 
   it("serves active-doc bootstrap from appended updates instead of re-encoding the active doc", async () => {
@@ -66,6 +66,48 @@ describe("server Yjs append-log persistence", () => {
       if (!mutatedDuringBootstrap && filePath.endsWith(".updates")) {
         mutatedDuringBootstrap = true;
         doc.getMap("root").set("b", "2");
+      }
+      return originalReadFile(...args);
+    });
+
+    const latestUpdate = await getLatestYjsUpdate(docName);
+    readFileSpy.mockRestore();
+
+    const restored = new Y.Doc();
+    if (latestUpdate) Y.applyUpdate(restored, latestUpdate);
+
+    expect(restored.getMap("root").get("b")).toBe("2");
+
+    const snapshot = getServerDiagnosticsSnapshot();
+    expect(
+      snapshot.events.some(
+        (event) =>
+          event.operation === "bootstrap.load" &&
+          event.profileKey === "bootstrap.load.active-doc-persisted-retry" &&
+          event.status === "deferred"
+      )
+    ).toBe(true);
+  });
+
+  it("rejects mixed checkpoint and log reads that do not cover the active doc", async () => {
+    const { getServerDiagnosticsSnapshot } = await import("../../apps/server/src/diagnostics");
+    const { getLatestYjsUpdate, getYDoc } = await import("../../apps/server/src/yjs");
+    const docName = "workspace:checkpoint-log-race";
+    const doc = await getYDoc(docName);
+
+    doc.getMap("root").set("a", "1");
+    await getLatestYjsUpdate(docName);
+    await vi.runOnlyPendingTimersAsync();
+
+    doc.getMap("root").set("b", "2");
+
+    let flushedBetweenReads = false;
+    const originalReadFile = fs.readFile;
+    const readFileSpy = vi.spyOn(fs, "readFile").mockImplementation(async (...args) => {
+      const filePath = String(args[0]);
+      if (!flushedBetweenReads && filePath.endsWith(".updates")) {
+        flushedBetweenReads = true;
+        await vi.runOnlyPendingTimersAsync();
       }
       return originalReadFile(...args);
     });

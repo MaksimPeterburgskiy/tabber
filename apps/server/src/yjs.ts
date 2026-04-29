@@ -53,17 +53,14 @@ function readPersistedCheckpointSync(docName: string): Uint8Array | null {
 }
 
 function readUpdateLogEntriesFromBuffer(buffer: Uint8Array): Uint8Array[] {
+  const source = Buffer.from(buffer);
   const entries: Uint8Array[] = [];
   let offset = 0;
-  while (offset + 4 <= buffer.length) {
-    const length =
-      (buffer[offset] << 24) |
-      (buffer[offset + 1] << 16) |
-      (buffer[offset + 2] << 8) |
-      buffer[offset + 3];
+  while (offset + 4 <= source.length) {
+    const length = source.readUInt32BE(offset);
     offset += 4;
-    if (length < 0 || offset + length > buffer.length) break;
-    entries.push(buffer.slice(offset, offset + length));
+    if (offset + length > source.length) break;
+    entries.push(new Uint8Array(source.subarray(offset, offset + length)));
     offset += length;
   }
   return entries;
@@ -102,6 +99,22 @@ function mergePersistedUpdates(checkpoint: Uint8Array | null, updates: Uint8Arra
   if (!checkpoint && updates.length === 0) return null;
   if (checkpoint && updates.length === 0) return checkpoint;
   return Y.mergeUpdates(checkpoint ? [checkpoint, ...updates] : updates);
+}
+
+function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function persistedUpdateCoversDoc(persisted: Uint8Array, doc: Y.Doc): boolean {
+  try {
+    return equalBytes(Y.encodeStateVectorFromUpdate(persisted), Y.encodeStateVector(doc));
+  } catch {
+    return false;
+  }
 }
 
 function encodeDocState(doc: WSSharedDoc, cause: string): Uint8Array {
@@ -616,7 +629,8 @@ async function getActivePersistedYjsUpdate(doc: WSSharedDoc): Promise<Uint8Array
 
     const persisted = await getPersistedYjsUpdate(doc.name);
     const pendingAfterRead = persistWrites.get(doc.name);
-    if (doc.updateGeneration === observedGeneration && !pendingAfterRead) {
+    const persistedCoversActiveDoc = persisted ? persistedUpdateCoversDoc(persisted, doc) : false;
+    if (doc.updateGeneration === observedGeneration && !pendingAfterRead && (!persisted || persistedCoversActiveDoc)) {
       if (persisted) {
         recordServerDiagnostic({
           operation: "bootstrap.load",
@@ -651,6 +665,7 @@ async function getActivePersistedYjsUpdate(doc: WSSharedDoc): Promise<Uint8Array
         observedGeneration,
         currentGeneration: doc.updateGeneration,
         pendingWrite: pendingAfterRead ? 1 : 0,
+        stalePersisted: persisted && !persistedCoversActiveDoc ? 1 : 0,
         attempt,
       },
     });

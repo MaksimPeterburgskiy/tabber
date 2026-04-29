@@ -1974,18 +1974,18 @@ export async function getTabEntriesForGroup(groupId: string): Promise<TabEntry[]
 
 export async function getTabEntriesForGroups(groupIds: string[]): Promise<Record<string, TabEntry[]>> {
   const uniqueGroupIds = uniqueIds(groupIds);
-  const result: Record<string, TabEntry[]> = Object.fromEntries(uniqueGroupIds.map((groupId) => [groupId, []]));
-  if (uniqueGroupIds.length === 0) return result;
+  if (uniqueGroupIds.length === 0) return {};
 
-  const entries = await db.tabEntries.where("groupId").anyOf(uniqueGroupIds).toArray();
-  entries.sort((a, b) => {
-    if (a.groupId === b.groupId) return a.position - b.position;
-    return uniqueGroupIds.indexOf(a.groupId) - uniqueGroupIds.indexOf(b.groupId);
-  });
-  for (const entry of entries) {
-    (result[entry.groupId] ??= []).push(entry);
-  }
-  return result;
+  const entriesByGroup = await Promise.all(
+    uniqueGroupIds.map(async (groupId) => {
+      const entries = await db.tabEntries
+        .where("[groupId+position]")
+        .between([groupId, Dexie.minKey], [groupId, Dexie.maxKey])
+        .toArray();
+      return [groupId, entries] as const;
+    })
+  );
+  return Object.fromEntries(entriesByGroup);
 }
 
 export async function updateTabEntry(
@@ -3284,14 +3284,15 @@ export async function getTabGroupSnapshots(groupId: string, limit = 25): Promise
 
 export async function countTabGroupSnapshotsBatch(groupIds: string[]): Promise<Record<string, number>> {
   const uniqueGroupIds = uniqueIds(groupIds);
-  const result: Record<string, number> = Object.fromEntries(uniqueGroupIds.map((groupId) => [groupId, 0]));
-  if (uniqueGroupIds.length === 0) return result;
+  if (uniqueGroupIds.length === 0) return {};
 
-  const rows = await db.tabGroupSnapshots.where("groupId").anyOf(uniqueGroupIds).toArray();
-  for (const row of rows) {
-    result[row.groupId] = (result[row.groupId] ?? 0) + 1;
-  }
-  return result;
+  const counts = await Promise.all(
+    uniqueGroupIds.map(async (groupId) => {
+      const count = await db.tabGroupSnapshots.where("groupId").equals(groupId).count();
+      return [groupId, count] as const;
+    })
+  );
+  return Object.fromEntries(counts);
 }
 
 export async function deleteTabGroupSnapshot(snapshotId: string): Promise<void> {

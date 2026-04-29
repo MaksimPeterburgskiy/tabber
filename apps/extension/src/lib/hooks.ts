@@ -15,9 +15,9 @@ import {
   getTabEntriesForGroups,
   getTabGroupsForWorkspace,
   getWorkspaceStats,
-  getWorkspaceStatsBatch,
   getWindowMappingsForGroups,
   countTabGroupSnapshotsBatch,
+  getWorkspaceStatsByWorkspaceIds,
   type TabGroupRecord,
   type WorkspaceRecord,
   type WindowMapping,
@@ -187,12 +187,12 @@ export function useWorkspacesWithStats() {
 
   return useLiveQuery(async () => {
     if (!workspaces) return undefined;
-    const statsByWorkspace = await getWorkspaceStatsBatch(workspaces.map((workspace) => workspace.id));
 
-    return workspaces.map((workspace) => ({
-      ...workspace,
-      ...(statsByWorkspace[workspace.id] ?? { groupCount: 0, tabCount: 0 }),
-    }));
+    const statsByWorkspaceId = await getWorkspaceStatsByWorkspaceIds(workspaces.map((workspace) => workspace.id));
+    return workspaces.map((workspace) => {
+      const stats = statsByWorkspaceId.get(workspace.id) ?? { groupCount: 0, tabCount: 0 };
+      return { ...workspace, ...stats };
+    });
   }, [workspaces, workspaceKey, tick]);
 }
 

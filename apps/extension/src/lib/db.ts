@@ -140,6 +140,11 @@ export interface WorkspaceRecord extends Workspace {
   color?: string;
   sortOrder: number;
   archived: boolean;
+  archivedSortKey: number;
+}
+
+function workspaceArchivedSortKey(archived: boolean | undefined): number {
+  return archived ? 1 : 0;
 }
 
 /**
@@ -221,6 +226,10 @@ const MAX_HISTORY_RETENTION_DAYS = 365;
 
 const MIN_SNAPSHOT_INTERVAL_MS = 60 * 1000; // 1 minute
 const MAX_SNAPSHOT_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const HISTORY_RETENTION_PRUNE_MIN_INTERVAL_MS = 5 * 60 * 1000;
+
+let lastWorkspaceVisitPruneStartedAt = 0;
+let workspaceVisitPrunePromise: Promise<void> | null = null;
 
 function clampInt(n: number, min: number, max: number): number {
   const i = Math.trunc(n);
@@ -396,7 +405,7 @@ db.version(3).stores({
 });
 
 db.version(4).stores({
-  workspaces: "id, name, sortOrder, archived, createdAt, updatedAt",
+  workspaces: "id, name, sortOrder, archivedSortKey, [archivedSortKey+sortOrder], archived, createdAt, updatedAt",
   tabGroups: "id, workspaceId, [workspaceId+position], name, position, createdAt, updatedAt",
   tabEntries: "id, groupId, [groupId+position], position, createdAt, updatedAt",
   tabMappings: "tabEntryId, browserTabId, groupId",
@@ -407,6 +416,10 @@ db.version(4).stores({
   workspaceVisits:
     "id, [workspaceId+urlId], workspaceId, [workspaceId+lastSeenAt], lastSeenAt, hostname, url, title, lastGroupId",
   tabGroupSnapshots: "id, groupId, createdAt, [groupId+createdAt], workspaceId, reason",
+}).upgrade((tx) => {
+  return tx.table<WorkspaceRecord, string>("workspaces").toCollection().modify((workspace) => {
+    workspace.archivedSortKey = workspaceArchivedSortKey(workspace.archived);
+  });
 });
 
 export { db };
@@ -726,6 +739,7 @@ async function materializeRootRowsOnce(
       color: value.color,
       sortOrder: value.sortOrder ?? 0,
       archived: value.archived ?? false,
+      archivedSortKey: workspaceArchivedSortKey(value.archived ?? false),
       createdAt: value.createdAt,
       updatedAt: value.updatedAt,
     });
@@ -1704,6 +1718,7 @@ export async function createWorkspace(
     name,
     sortOrder: options.sortOrder ?? 0,
     archived: options.archived ?? false,
+    archivedSortKey: workspaceArchivedSortKey(options.archived ?? false),
     icon: options.icon,
     color: options.color,
     createdAt: timestamp,
@@ -1734,7 +1749,10 @@ export async function getWorkspace(id: string): Promise<WorkspaceRecord | undefi
 }
 
 export async function getAllWorkspaces(): Promise<WorkspaceRecord[]> {
-  return db.workspaces.orderBy("sortOrder").filter((w) => !w.archived).toArray();
+  return db.workspaces
+    .where("[archivedSortKey+sortOrder]")
+    .between([0, Dexie.minKey], [0, Dexie.maxKey])
+    .toArray();
 }
 
 export async function updateWorkspace(
@@ -1749,7 +1767,16 @@ export async function updateWorkspace(
   if (!existing) throw new Error(`Workspace not found: ${id}`);
 
   root.doc.transact(() => {
-    yWorkspaces.set(id, { ...existing, ...updates, id, createdAt: existing.createdAt, updatedAt: now() });
+    const archived = updates.archived ?? existing.archived ?? false;
+    yWorkspaces.set(id, {
+      ...existing,
+      ...updates,
+      archived,
+      archivedSortKey: workspaceArchivedSortKey(archived),
+      id,
+      createdAt: existing.createdAt,
+      updatedAt: now(),
+    });
   });
 
   await materializeRootOnce(createLocalRootMutationCause("workspace-update"));
@@ -3051,6 +3078,37 @@ async function getBrowserTabPresenceById(browserTabIds: readonly number[]): Prom
 // Workspace History (local)
 // ============================================
 
+export async function pruneWorkspaceVisitsRetention(params: {
+  retentionDays?: number;
+  now?: number;
+  force?: boolean;
+} = {}): Promise<void> {
+  const timestamp = params.now ?? Date.now();
+  if (!params.force && timestamp - lastWorkspaceVisitPruneStartedAt < HISTORY_RETENTION_PRUNE_MIN_INTERVAL_MS) {
+    if (workspaceVisitPrunePromise) await workspaceVisitPrunePromise;
+    return;
+  }
+
+  const retentionDays = params.retentionDays ?? (await getAppSettings()).historyRetentionDays;
+  const cutoff = timestamp - retentionDays * 24 * 60 * 60 * 1000;
+  lastWorkspaceVisitPruneStartedAt = timestamp;
+  workspaceVisitPrunePromise = db.workspaceVisits.where("lastSeenAt").below(cutoff).delete().then(() => undefined);
+
+  try {
+    await workspaceVisitPrunePromise;
+  } finally {
+    if (workspaceVisitPrunePromise) workspaceVisitPrunePromise = null;
+  }
+}
+
+function scheduleWorkspaceVisitsRetentionPrune(params: { retentionDays: number; now: number }): void {
+  if (params.now - lastWorkspaceVisitPruneStartedAt < HISTORY_RETENTION_PRUNE_MIN_INTERVAL_MS) return;
+  void pruneWorkspaceVisitsRetention({
+    retentionDays: params.retentionDays,
+    now: params.now,
+  }).catch((err) => console.warn("[Tabber] Failed to prune workspace history retention:", err));
+}
+
 export async function recordWorkspaceVisit(params: {
   workspaceId: string;
   url: string;
@@ -3097,15 +3155,15 @@ export async function recordWorkspaceVisit(params: {
       };
       await db.workspaceVisits.add(visit);
     }
-
-    const cutoff = timestamp - retentionDays * 24 * 60 * 60 * 1000;
-    await db.workspaceVisits.where("lastSeenAt").below(cutoff).delete();
   });
+
   broadcastDbInvalidated({
     scope: "history",
     workspaceId: params.workspaceId,
     groupId: params.lastGroupId,
   });
+
+  scheduleWorkspaceVisitsRetentionPrune({ retentionDays, now: timestamp });
 }
 
 export async function recordWorkspaceVisitForGroup(params: {
@@ -3128,12 +3186,12 @@ export async function getRecentWorkspaceVisits(
   workspaceId: string,
   limit = 30
 ): Promise<WorkspaceVisit[]> {
-  const rows = await db.workspaceVisits
+  return db.workspaceVisits
     .where("[workspaceId+lastSeenAt]")
     .between([workspaceId, Dexie.minKey], [workspaceId, Dexie.maxKey])
+    .reverse()
+    .limit(limit)
     .toArray();
-
-  return rows.reverse().slice(0, limit);
 }
 
 export async function searchWorkspaceVisits(params: {
@@ -3216,13 +3274,12 @@ export async function countTabGroupSnapshots(groupId: string): Promise<number> {
 }
 
 export async function getTabGroupSnapshots(groupId: string, limit = 25): Promise<TabGroupSnapshot[]> {
-  const rows = await db.tabGroupSnapshots
+  return db.tabGroupSnapshots
     .where("[groupId+createdAt]")
-    .between([groupId, 0], [groupId, Number.MAX_SAFE_INTEGER])
+    .between([groupId, Dexie.minKey], [groupId, Dexie.maxKey])
     .reverse()
     .limit(limit)
     .toArray();
-  return rows;
 }
 
 export async function countTabGroupSnapshotsBatch(groupIds: string[]): Promise<Record<string, number>> {
@@ -3316,7 +3373,50 @@ export async function getWorkspaceStats(workspaceId: string): Promise<{
   groupCount: number;
   tabCount: number;
 }> {
-  return (await getWorkspaceStatsBatch([workspaceId]))[workspaceId] ?? { groupCount: 0, tabCount: 0 };
+  return (await getWorkspaceStatsByWorkspaceIds([workspaceId])).get(workspaceId) ?? {
+    groupCount: 0,
+    tabCount: 0,
+  };
+}
+
+export async function getWorkspaceStatsByWorkspaceIds(workspaceIds: string[]): Promise<
+  Map<
+    string,
+    {
+      groupCount: number;
+      tabCount: number;
+    }
+  >
+> {
+  const uniqueWorkspaceIds = uniqueIds(workspaceIds);
+  const stats = new Map<string, { groupCount: number; tabCount: number }>();
+  for (const workspaceId of uniqueWorkspaceIds) {
+    stats.set(workspaceId, { groupCount: 0, tabCount: 0 });
+  }
+  if (uniqueWorkspaceIds.length === 0) return stats;
+
+  const groups = await db.tabGroups.where("workspaceId").anyOf(uniqueWorkspaceIds).toArray();
+  const groupIds = groups.map((group) => group.id);
+  const groupWorkspaceIds = new Map<string, string>();
+  for (const group of groups) {
+    groupWorkspaceIds.set(group.id, group.workspaceId);
+    const current = stats.get(group.workspaceId);
+    if (current) current.groupCount += 1;
+  }
+
+  if (groupIds.length === 0) return stats;
+
+  await db.tabEntries
+    .where("groupId")
+    .anyOf(groupIds)
+    .each((tab) => {
+      const workspaceId = groupWorkspaceIds.get(tab.groupId);
+      if (!workspaceId) return;
+      const current = stats.get(workspaceId);
+      if (current) current.tabCount += 1;
+    });
+
+  return stats;
 }
 
 export async function getWorkspaceStatsBatch(workspaceIds: string[]): Promise<
@@ -3328,34 +3428,8 @@ export async function getWorkspaceStatsBatch(workspaceIds: string[]): Promise<
     }
   >
 > {
-  const uniqueWorkspaceIds = uniqueIds(workspaceIds);
-  const stats: Record<string, { groupCount: number; tabCount: number }> = Object.fromEntries(
-    uniqueWorkspaceIds.map((workspaceId) => [workspaceId, { groupCount: 0, tabCount: 0 }])
-  );
-  if (uniqueWorkspaceIds.length === 0) return stats;
-
-  const groups = await db.tabGroups.where("workspaceId").anyOf(uniqueWorkspaceIds).toArray();
-  const workspaceByGroupId = new Map<string, string>();
-  for (const group of groups) {
-    workspaceByGroupId.set(group.id, group.workspaceId);
-    const workspaceStats = stats[group.workspaceId] ?? { groupCount: 0, tabCount: 0 };
-    workspaceStats.groupCount += 1;
-    stats[group.workspaceId] = workspaceStats;
-  }
-
-  const groupIds = groups.map((group) => group.id);
-  if (groupIds.length > 0) {
-    const entries = await db.tabEntries.where("groupId").anyOf(groupIds).toArray();
-    for (const entry of entries) {
-      const workspaceId = workspaceByGroupId.get(entry.groupId);
-      if (!workspaceId) continue;
-      const workspaceStats = stats[workspaceId] ?? { groupCount: 0, tabCount: 0 };
-      workspaceStats.tabCount += 1;
-      stats[workspaceId] = workspaceStats;
-    }
-  }
-
-  return stats;
+  const statsByWorkspaceId = await getWorkspaceStatsByWorkspaceIds(workspaceIds);
+  return Object.fromEntries(statsByWorkspaceId.entries());
 }
 
 export function getMaterializerDebugState(): {
@@ -3416,6 +3490,9 @@ export async function resetExtensionLocalStateForTests(): Promise<void> {
   yjsStorageReadyPromise = null;
   settingsCache = null;
   groupWorkspaceCache.clear();
+  lastWorkspaceVisitPruneStartedAt = 0;
+  await workspaceVisitPrunePromise?.catch(() => undefined);
+  workspaceVisitPrunePromise = null;
   await resetRecentTabReplacementStateForTests();
 
   await db.transaction(

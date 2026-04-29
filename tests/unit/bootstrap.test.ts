@@ -36,6 +36,20 @@ describe("selectBootstrapUpdate", () => {
     expect(result.requestedDiff).toBe(true);
     expect(result.update).toBeNull();
   });
+
+  it("returns a tiny diff when the client state vector is already current", () => {
+    const doc = new Y.Doc();
+    doc.getMap("root").set("a", "1");
+    doc.getMap("root").set("b", "2");
+    const latestUpdate = Y.encodeStateAsUpdate(doc);
+    const stateVector = Buffer.from(Y.encodeStateVector(doc)).toString("base64");
+
+    const result = selectBootstrapUpdate(latestUpdate, stateVector);
+    expect(result.mode).toBe("diff");
+    expect(result.requestedDiff).toBe(true);
+    expect(result.invalidStateVector).toBe(false);
+    expect(result.returnedBytes).toBeLessThan(result.fullBytes);
+  });
 });
 
 describe("shouldFinalizeDocAfterDisconnect", () => {

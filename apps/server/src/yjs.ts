@@ -17,18 +17,28 @@ const DATA_DIR = process.env.TABBER_DATA_DIR || path.join(process.cwd(), "data")
 const YJS_DIR = path.join(DATA_DIR, "yjs");
 const PERSIST_DEBOUNCE_MS = 1_000;
 const PING_TIMEOUT_MS = 30_000;
+const ACTIVE_BOOTSTRAP_PERSISTED_ATTEMPTS = 2;
+const SERVER_LOAD_ORIGIN = Symbol("tabber:server-load");
 
 function docFilename(docName: string): string {
   return `${encodeURIComponent(docName)}.bin`;
+}
+
+function docLogFilename(docName: string): string {
+  return `${encodeURIComponent(docName)}.updates`;
 }
 
 function docPath(docName: string): string {
   return path.join(YJS_DIR, docFilename(docName));
 }
 
-function readPersistedStateSync(docName: string): Uint8Array | null {
+function docLogPath(docName: string): string {
+  return path.join(YJS_DIR, docLogFilename(docName));
+}
+
+function readFileSyncOrNull(filePath: string): Uint8Array | null {
   try {
-    const buf = fsSync.readFileSync(docPath(docName));
+    const buf = fsSync.readFileSync(filePath);
     return new Uint8Array(buf);
   } catch (err) {
     if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
@@ -36,6 +46,62 @@ function readPersistedStateSync(docName: string): Uint8Array | null {
     }
     throw err;
   }
+}
+
+function readPersistedCheckpointSync(docName: string): Uint8Array | null {
+  return readFileSyncOrNull(docPath(docName));
+}
+
+function readUpdateLogEntriesFromBuffer(buffer: Uint8Array): Uint8Array[] {
+  const entries: Uint8Array[] = [];
+  let offset = 0;
+  while (offset + 4 <= buffer.length) {
+    const length =
+      (buffer[offset] << 24) |
+      (buffer[offset + 1] << 16) |
+      (buffer[offset + 2] << 8) |
+      buffer[offset + 3];
+    offset += 4;
+    if (length < 0 || offset + length > buffer.length) break;
+    entries.push(buffer.slice(offset, offset + length));
+    offset += length;
+  }
+  return entries;
+}
+
+function readPersistedUpdateLogSync(docName: string): Uint8Array[] {
+  const log = readFileSyncOrNull(docLogPath(docName));
+  return log ? readUpdateLogEntriesFromBuffer(log) : [];
+}
+
+async function readPersistedCheckpoint(docName: string): Promise<Uint8Array | null> {
+  try {
+    const buf = await fs.readFile(docPath(docName));
+    return new Uint8Array(buf);
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function readPersistedUpdateLog(docName: string): Promise<{ updates: Uint8Array[]; bytes: number }> {
+  try {
+    const buf = await fs.readFile(docLogPath(docName));
+    return { updates: readUpdateLogEntriesFromBuffer(new Uint8Array(buf)), bytes: buf.length };
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
+      return { updates: [], bytes: 0 };
+    }
+    throw err;
+  }
+}
+
+function mergePersistedUpdates(checkpoint: Uint8Array | null, updates: Uint8Array[]): Uint8Array | null {
+  if (!checkpoint && updates.length === 0) return null;
+  if (checkpoint && updates.length === 0) return checkpoint;
+  return Y.mergeUpdates(checkpoint ? [checkpoint, ...updates] : updates);
 }
 
 function encodeDocState(doc: WSSharedDoc, cause: string): Uint8Array {
@@ -68,29 +134,27 @@ async function writePersistedState(docName: string, state: Uint8Array): Promise<
   await fs.rename(tmp, target);
 }
 
+async function appendPersistedUpdate(docName: string, update: Uint8Array): Promise<void> {
+  await fs.mkdir(YJS_DIR, { recursive: true });
+  const length = Buffer.allocUnsafe(4);
+  length.writeUInt32BE(update.length, 0);
+  await fs.appendFile(docLogPath(docName), Buffer.concat([length, Buffer.from(update)]));
+}
+
+async function clearPersistedUpdateLog(docName: string): Promise<void> {
+  await fs.mkdir(YJS_DIR, { recursive: true });
+  await fs.writeFile(docLogPath(docName), new Uint8Array());
+}
+
 const persistTimers = new Map<string, NodeJS.Timeout>();
 const persistWrites = new Map<string, Promise<void>>();
 const finalizingDocs = new Map<string, Promise<void>>();
 
-function enqueuePersistWrite(docName: string, state: Uint8Array): Promise<void> {
+function enqueuePersistTask(docName: string, task: () => Promise<void>): Promise<void> {
   const previous = persistWrites.get(docName) ?? Promise.resolve();
   const next = previous
     .catch(() => undefined)
-    .then(async () => {
-      const startedAt = highResNowMs();
-      await writePersistedState(docName, state);
-      recordServerDiagnostic({
-        operation: "persist.flush",
-        status: "success",
-        durationMs: elapsedHighResMs(startedAt),
-        ids: {
-          docName,
-        },
-        bytes: {
-          payload: state.length,
-        },
-      });
-    })
+    .then(task)
     .finally(() => {
       if (persistWrites.get(docName) === next) {
         persistWrites.delete(docName);
@@ -101,6 +165,45 @@ function enqueuePersistWrite(docName: string, state: Uint8Array): Promise<void> 
   return next;
 }
 
+function enqueueAppendUpdate(docName: string, update: Uint8Array): Promise<void> {
+  return enqueuePersistTask(docName, async () => {
+    const startedAt = highResNowMs();
+    await appendPersistedUpdate(docName, update);
+    recordServerDiagnostic({
+      operation: "persist.append",
+      status: "success",
+      durationMs: elapsedHighResMs(startedAt),
+      ids: {
+        docName,
+      },
+      bytes: {
+        payload: update.length,
+      },
+    });
+  });
+}
+
+function enqueueCheckpointWrite(doc: WSSharedDoc, cause: string): Promise<void> {
+  return enqueuePersistTask(doc.name, async () => {
+    const startedAt = highResNowMs();
+    const state = encodeDocState(doc, cause);
+    await writePersistedState(doc.name, state);
+    await clearPersistedUpdateLog(doc.name);
+    recordServerDiagnostic({
+      operation: "persist.flush",
+      status: "success",
+      durationMs: elapsedHighResMs(startedAt),
+      ids: {
+        docName: doc.name,
+      },
+      bytes: {
+        payload: state.length,
+      },
+      cause,
+    });
+  });
+}
+
 async function flushPersistNow(doc: WSSharedDoc): Promise<void> {
   const pending = persistTimers.get(doc.name);
   if (pending) {
@@ -108,7 +211,7 @@ async function flushPersistNow(doc: WSSharedDoc): Promise<void> {
     persistTimers.delete(doc.name);
   }
 
-  await enqueuePersistWrite(doc.name, encodeDocState(doc, "flush-now"));
+  await enqueueCheckpointWrite(doc, "flush-now");
 }
 
 function schedulePersist(doc: WSSharedDoc): void {
@@ -127,7 +230,7 @@ function schedulePersist(doc: WSSharedDoc): void {
 
   const timer = setTimeout(() => {
     persistTimers.delete(doc.name);
-    void enqueuePersistWrite(doc.name, encodeDocState(doc, "debounced")).catch((err) => {
+    void enqueueCheckpointWrite(doc, "debounced-checkpoint").catch((err) => {
       console.error("[Tabber] Failed to persist Yjs doc:", doc.name, err);
       recordServerDiagnostic({
         operation: "persist.flush",
@@ -192,12 +295,28 @@ function isSocketOpen(conn: any): boolean {
   return conn?.readyState === openState;
 }
 
-function updateHandler(update: Uint8Array, _origin: unknown, doc: WSSharedDoc): void {
+function updateHandler(update: Uint8Array, origin: unknown, doc: WSSharedDoc): void {
+  if (origin === SERVER_LOAD_ORIGIN) return;
+
+  doc.updateGeneration += 1;
   const encoder = encoding.createEncoder();
   encoding.writeVarUint(encoder, messageSync);
   syncProtocol.writeUpdate(encoder, update);
   const message = encoding.toUint8Array(encoder);
   doc.conns.forEach((_, conn) => send(doc, conn, message));
+  void enqueueAppendUpdate(doc.name, update).catch((err) => {
+    console.error("[Tabber] Failed to append Yjs update:", doc.name, err);
+    recordServerDiagnostic({
+      operation: "persist.append",
+      status: "error",
+      ids: {
+        docName: doc.name,
+      },
+      detail: {
+        message: err instanceof Error ? err.message : String(err),
+      },
+    });
+  });
   schedulePersist(doc);
 }
 
@@ -205,11 +324,13 @@ export class WSSharedDoc extends Y.Doc {
   name: string;
   conns: Map<any, Set<number>>;
   awareness: awarenessProtocol.Awareness;
+  updateGeneration: number;
 
   constructor(name: string) {
     super({ gc: true });
     this.name = name;
     this.conns = new Map();
+    this.updateGeneration = 0;
     this.awareness = new awarenessProtocol.Awareness(this);
     this.awareness.setLocalState(null);
 
@@ -315,9 +436,13 @@ export async function getYDoc(docName: string, gc = true): Promise<WSSharedDoc> 
   const doc = new WSSharedDoc(docName);
   doc.gc = gc;
 
-  const stored = readPersistedStateSync(docName);
-  if (stored) {
-    Y.applyUpdate(doc, stored);
+  const checkpoint = readPersistedCheckpointSync(docName);
+  if (checkpoint) {
+    Y.applyUpdate(doc, checkpoint, SERVER_LOAD_ORIGIN);
+  }
+  const updates = readPersistedUpdateLogSync(docName);
+  for (const update of updates) {
+    Y.applyUpdate(doc, update, SERVER_LOAD_ORIGIN);
   }
 
   docs.set(docName, doc);
@@ -456,27 +581,99 @@ export async function getPersistedYjsUpdate(docName: string): Promise<Uint8Array
       }),
     },
     async () => {
-      try {
-        const buf = await fs.readFile(docPath(docName));
-        return new Uint8Array(buf);
-      } catch (err) {
-        if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
-          return null;
-        }
-        throw err;
-      }
+      const checkpoint = await readPersistedCheckpoint(docName);
+      const log = await readPersistedUpdateLog(docName);
+      const startedAt = highResNowMs();
+      const merged = mergePersistedUpdates(checkpoint, log.updates);
+      recordServerDiagnostic({
+        operation: "persist.merge",
+        profileKey: "persist.merge.bootstrap",
+        status: "success",
+        durationMs: elapsedHighResMs(startedAt),
+        ids: {
+          docName,
+        },
+        bytes: {
+          checkpoint: checkpoint?.length ?? 0,
+          log: log.bytes,
+          payload: merged?.length ?? 0,
+        },
+        counts: {
+          updates: log.updates.length,
+        },
+        noOp: merged === null,
+      });
+      return merged;
     }
   );
+}
+
+async function getActivePersistedYjsUpdate(doc: WSSharedDoc): Promise<Uint8Array | null> {
+  for (let attempt = 1; attempt <= ACTIVE_BOOTSTRAP_PERSISTED_ATTEMPTS; attempt += 1) {
+    const observedGeneration = doc.updateGeneration;
+    const pendingWrite = persistWrites.get(doc.name);
+    if (pendingWrite) await pendingWrite.catch(() => undefined);
+
+    const persisted = await getPersistedYjsUpdate(doc.name);
+    const pendingAfterRead = persistWrites.get(doc.name);
+    if (doc.updateGeneration === observedGeneration && !pendingAfterRead) {
+      if (persisted) {
+        recordServerDiagnostic({
+          operation: "bootstrap.load",
+          profileKey: "bootstrap.load.active-doc-persisted",
+          status: "success",
+          cause: "active-persisted",
+          ids: {
+            docName: doc.name,
+          },
+          bytes: {
+            payload: persisted.length,
+          },
+          counts: {
+            connections: doc.conns.size,
+            generation: doc.updateGeneration,
+            attempt,
+          },
+        });
+      }
+      return persisted;
+    }
+
+    recordServerDiagnostic({
+      operation: "bootstrap.load",
+      profileKey: "bootstrap.load.active-doc-persisted-retry",
+      status: "deferred",
+      cause: "active-persisted-race",
+      ids: {
+        docName: doc.name,
+      },
+      counts: {
+        observedGeneration,
+        currentGeneration: doc.updateGeneration,
+        pendingWrite: pendingAfterRead ? 1 : 0,
+        attempt,
+      },
+    });
+
+    if (pendingAfterRead) await pendingAfterRead.catch(() => undefined);
+  }
+
+  return null;
 }
 
 export async function getLatestYjsUpdate(docName: string): Promise<Uint8Array | null> {
   const active = docs.get(docName);
   if (active) {
+    const persisted = await getActivePersistedYjsUpdate(active);
+    if (persisted) {
+      return persisted;
+    }
+
     return profileServerDiagnosticStep(
       {
         operation: "bootstrap.load",
-        profileKey: "bootstrap.load.active-doc",
-        cause: "active",
+        profileKey: "bootstrap.load.active-doc-fallback",
+        cause: "active-fallback",
         ids: {
           docName,
         },
@@ -489,7 +686,7 @@ export async function getLatestYjsUpdate(docName: string): Promise<Uint8Array | 
           },
         }),
       },
-      () => encodeDocState(active, "bootstrap-active")
+      () => encodeDocState(active, "bootstrap-active-fallback")
     );
   }
 

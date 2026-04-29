@@ -1,6 +1,8 @@
 # Tabber
 
-workspace and tab sync browser extension.
+Tabber is a local-first browser extension for workspace and tab sync. The
+extension keeps the local IndexedDB state as the source of truth; the optional
+server acts as a sync relay for self-hosted development and testing.
 
 ## Project Structure
 
@@ -96,7 +98,8 @@ pnpm typecheck
 
 ## Server Configuration
 
-Create `apps/server/.env`:
+Copy `apps/server/.env.example` to `apps/server/.env` if you want to run the
+server directly without the worktree scripts:
 
 ```
 HOST=0.0.0.0
@@ -200,4 +203,4 @@ The committed `.vscode/launch.json` also includes Playwright-backed launch entri
 
 ## License
 
-MIT
+MIT. See [LICENSE](./LICENSE).

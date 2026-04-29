@@ -37,17 +37,19 @@ import {
     saveCurrentWindow,
     updateWorkspace,
     updateTabGroup,
-    useTabEntries,
+    useSnapshotCounts,
+    useTabEntriesByGroup,
     useTabGroup,
     useTabGroups,
     useWorkspaces,
     useAppSettings,
     useWorkspaceVisits,
+    useWindowMappings,
     type TabGroupRecord,
     type WorkspaceRecord,
     useTabGroupSnapshots,
     unlinkWindowByBrowserId,
-    useWindowMapping,
+    type WindowMapping,
     useWindowMappingByBrowserId,
 } from "@/lib";
 import { setYjsMaterializerActive } from "@/lib/db";
@@ -55,6 +57,7 @@ import { startTabberSyncOwnerLease } from "@/lib/syncOwner";
 import { cn } from "@/lib/utils";
 import { setTabberSyncConfig, setTabberSyncOwnerActive, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
 import { SettingsPanel } from "./SettingsPanel";
+import type { TabEntry } from "@tabber/shared";
 
 const TEST_HOOKS_ENABLED = import.meta.env.VITE_TABBER_ENABLE_TEST_HOOKS === "1";
 
@@ -964,6 +967,10 @@ function WorkspaceDetailPanel({
   const [historyQuery, setHistoryQuery] = useState("");
   const appSettings = useAppSettings();
   const visits = useWorkspaceVisits({ workspaceId: workspace.id, query: historyQuery, limit: 30 });
+  const groupIds = groups?.map((group) => group.id);
+  const tabsByGroup = useTabEntriesByGroup(groupIds);
+  const snapshotCounts = useSnapshotCounts(groupIds);
+  const mappingsByGroup = useWindowMappings(groupIds);
 
   useEffect(() => {
     setIsEditingWorkspaceName(false);
@@ -1075,6 +1082,9 @@ function WorkspaceDetailPanel({
                 <TabGroupCard
                   key={group.id}
                   group={group}
+                  tabs={tabsByGroup?.[group.id]}
+                  snapshotCount={snapshotCounts?.[group.id]}
+                  groupMapping={mappingsByGroup?.[group.id]}
                   isLinkedToCurrentWindow={linkedGroupId === group.id}
                   currentWindowId={currentWindowId}
                   isCurrentWindowLinked={!!linkedGroupId}
@@ -1145,6 +1155,9 @@ function WorkspaceDetailPanel({
 
 interface TabGroupCardProps {
   group: TabGroupRecord;
+  tabs: TabEntry[] | undefined;
+  snapshotCount: number | undefined;
+  groupMapping: WindowMapping | undefined;
   isLinkedToCurrentWindow: boolean;
   currentWindowId: number | null;
   isCurrentWindowLinked: boolean;
@@ -1158,6 +1171,9 @@ interface TabGroupCardProps {
 
 function TabGroupCard({
   group,
+  tabs,
+  snapshotCount,
+  groupMapping,
   isLinkedToCurrentWindow,
   currentWindowId,
   isCurrentWindowLinked,
@@ -1168,14 +1184,12 @@ function TabGroupCard({
   onLink,
   onShowAlert,
 }: TabGroupCardProps) {
-  const tabs = useTabEntries(group.id);
   const [isExpanded, setIsExpanded] = useState(true);
   const [isSnapshotsExpanded, setIsSnapshotsExpanded] = useState(false);
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(group.name);
   const skipNameBlurCommitRef = useRef(false);
-  const snapshots = useTabGroupSnapshots(group.id, 10);
-  const groupMapping = useWindowMapping(group.id);
+  const snapshots = useTabGroupSnapshots(isSnapshotsExpanded ? group.id : undefined, 10);
 
   useEffect(() => {
     setIsSnapshotsExpanded(false);
@@ -1364,7 +1378,7 @@ function TabGroupCard({
               <div>
                 <p className="text-sm font-medium text-foreground">Restore points</p>
                 <p className="text-xs text-muted-foreground">
-                  {snapshots?.length ?? 0} snapshot{(snapshots?.length ?? 0) === 1 ? "" : "s"}
+                  {snapshotCount ?? 0} snapshot{(snapshotCount ?? 0) === 1 ? "" : "s"}
                 </p>
               </div>
               <div className="flex items-center gap-1">

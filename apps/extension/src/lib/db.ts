@@ -315,6 +315,7 @@ export async function updateAppSettings(updates: Partial<AppSettings>): Promise<
   });
 
   settingsCache = { settings: next, fetchedAt: Date.now() };
+  broadcastDbInvalidated({ scope: "settings" });
   return next;
 }
 
@@ -326,6 +327,7 @@ export async function resetAppSettings(): Promise<AppSettings> {
     updatedAt: now(),
   });
   settingsCache = { settings: DEFAULT_SETTINGS, fetchedAt: Date.now() };
+  broadcastDbInvalidated({ scope: "settings" });
   return DEFAULT_SETTINGS;
 }
 
@@ -390,6 +392,20 @@ db.version(3).stores({
   sessions: "id, &browserWindowId, linkedGroupId, lastSeenAt",
   workspaceVisits:
     "id, [workspaceId+urlId], workspaceId, lastSeenAt, hostname, url, title, lastGroupId",
+  tabGroupSnapshots: "id, groupId, createdAt, [groupId+createdAt], workspaceId, reason",
+});
+
+db.version(4).stores({
+  workspaces: "id, name, sortOrder, archived, createdAt, updatedAt",
+  tabGroups: "id, workspaceId, [workspaceId+position], name, position, createdAt, updatedAt",
+  tabEntries: "id, groupId, [groupId+position], position, createdAt, updatedAt",
+  tabMappings: "tabEntryId, browserTabId, groupId",
+  windowMappings: "groupId, browserWindowId, isLinked",
+  deviceInfo: "id, deviceId",
+  meta: "key, updatedAt",
+  sessions: "id, &browserWindowId, linkedGroupId, lastSeenAt",
+  workspaceVisits:
+    "id, [workspaceId+urlId], workspaceId, [workspaceId+lastSeenAt], lastSeenAt, hostname, url, title, lastGroupId",
   tabGroupSnapshots: "id, groupId, createdAt, [groupId+createdAt], workspaceId, reason",
 });
 
@@ -1093,8 +1109,21 @@ async function materializeWorkspaceRowsOnce(
     groupWorkspaceCache.delete(groupId);
   }
 
+  const affectedGroupIds = uniqueIds([
+    ...targetTabGroupIds,
+    ...deletedGroupIds,
+    ...(invalidation.rematerializeGroups ? orderedGroups.map((group) => group.id) : []),
+  ]);
+  const affectedTabEntryIds = invalidation.rematerializeAllTabs ? [] : uniqueIds(invalidation.dirtyTabEntryIds);
   const materializationId = `workspace:${workspaceId}:${context.generation}:${context.pass}`;
-  broadcastDbInvalidated({ scope: "workspace", workspaceId, cause, materializationId });
+  broadcastDbInvalidated({
+    scope: "workspace",
+    workspaceId,
+    affectedGroupIds,
+    affectedTabEntryIds,
+    cause,
+    materializationId,
+  });
   notifyDbMaterialized("workspace", workspaceId, cause, materializationId);
 
   const fullPass = invalidation.rematerializeGroups && invalidation.rematerializeAllTabs;
@@ -1808,7 +1837,10 @@ export async function getTabGroup(id: string): Promise<TabGroupRecord | undefine
 }
 
 export async function getTabGroupsForWorkspace(workspaceId: string): Promise<TabGroupRecord[]> {
-  return db.tabGroups.where("workspaceId").equals(workspaceId).sortBy("position");
+  return db.tabGroups
+    .where("[workspaceId+position]")
+    .between([workspaceId, Dexie.minKey], [workspaceId, Dexie.maxKey])
+    .toArray();
 }
 
 export async function updateTabGroup(
@@ -1907,7 +1939,26 @@ export async function getTabEntry(id: string): Promise<TabEntry | undefined> {
 }
 
 export async function getTabEntriesForGroup(groupId: string): Promise<TabEntry[]> {
-  return db.tabEntries.where("groupId").equals(groupId).sortBy("position");
+  return db.tabEntries
+    .where("[groupId+position]")
+    .between([groupId, Dexie.minKey], [groupId, Dexie.maxKey])
+    .toArray();
+}
+
+export async function getTabEntriesForGroups(groupIds: string[]): Promise<Record<string, TabEntry[]>> {
+  const uniqueGroupIds = uniqueIds(groupIds);
+  const result: Record<string, TabEntry[]> = Object.fromEntries(uniqueGroupIds.map((groupId) => [groupId, []]));
+  if (uniqueGroupIds.length === 0) return result;
+
+  const entries = await db.tabEntries.where("groupId").anyOf(uniqueGroupIds).toArray();
+  entries.sort((a, b) => {
+    if (a.groupId === b.groupId) return a.position - b.position;
+    return uniqueGroupIds.indexOf(a.groupId) - uniqueGroupIds.indexOf(b.groupId);
+  });
+  for (const entry of entries) {
+    (result[entry.groupId] ??= []).push(entry);
+  }
+  return result;
 }
 
 export async function updateTabEntry(
@@ -1966,10 +2017,21 @@ export async function setWindowMapping(
 
     await db.windowMappings.put({ groupId, browserWindowId, isLinked });
   });
+  broadcastDbInvalidated({
+    scope: "group",
+    groupId,
+  });
 }
 
 export async function getWindowMapping(groupId: string): Promise<WindowMapping | undefined> {
   return db.windowMappings.get(groupId);
+}
+
+export async function getWindowMappingsForGroups(groupIds: string[]): Promise<Record<string, WindowMapping>> {
+  const uniqueGroupIds = uniqueIds(groupIds);
+  if (uniqueGroupIds.length === 0) return {};
+  const mappings = await db.windowMappings.where("groupId").anyOf(uniqueGroupIds).toArray();
+  return Object.fromEntries(mappings.map((mapping) => [mapping.groupId, mapping]));
 }
 
 export async function getWindowMappingByBrowserId(
@@ -2030,6 +2092,10 @@ export async function getWindowMappingByBrowserId(
 
 export async function removeWindowMapping(groupId: string): Promise<void> {
   await db.windowMappings.delete(groupId);
+  broadcastDbInvalidated({
+    scope: "group",
+    groupId,
+  });
 }
 
 export async function setTabMapping(
@@ -2453,6 +2519,10 @@ export async function unlinkWindowByBrowserId(browserWindowId: number): Promise<
     if (session) {
       await db.sessions.update(session.id, { linkedGroupId: undefined });
     }
+  });
+  broadcastDbInvalidated({
+    scope: "workspace",
+    affectedGroupIds: groupIds,
   });
 }
 
@@ -3031,6 +3101,11 @@ export async function recordWorkspaceVisit(params: {
     const cutoff = timestamp - retentionDays * 24 * 60 * 60 * 1000;
     await db.workspaceVisits.where("lastSeenAt").below(cutoff).delete();
   });
+  broadcastDbInvalidated({
+    scope: "history",
+    workspaceId: params.workspaceId,
+    groupId: params.lastGroupId,
+  });
 }
 
 export async function recordWorkspaceVisitForGroup(params: {
@@ -3054,9 +3129,9 @@ export async function getRecentWorkspaceVisits(
   limit = 30
 ): Promise<WorkspaceVisit[]> {
   const rows = await db.workspaceVisits
-    .where("workspaceId")
-    .equals(workspaceId)
-    .sortBy("lastSeenAt");
+    .where("[workspaceId+lastSeenAt]")
+    .between([workspaceId, Dexie.minKey], [workspaceId, Dexie.maxKey])
+    .toArray();
 
   return rows.reverse().slice(0, limit);
 }
@@ -3119,6 +3194,11 @@ export async function createTabGroupSnapshot(params: {
   };
 
   await db.tabGroupSnapshots.add(snapshot);
+  broadcastDbInvalidated({
+    scope: "group",
+    workspaceId: group.workspaceId,
+    groupId: group.id,
+  });
   return snapshot;
 }
 
@@ -3136,12 +3216,37 @@ export async function countTabGroupSnapshots(groupId: string): Promise<number> {
 }
 
 export async function getTabGroupSnapshots(groupId: string, limit = 25): Promise<TabGroupSnapshot[]> {
-  const rows = await db.tabGroupSnapshots.where("groupId").equals(groupId).sortBy("createdAt");
-  return rows.reverse().slice(0, limit);
+  const rows = await db.tabGroupSnapshots
+    .where("[groupId+createdAt]")
+    .between([groupId, 0], [groupId, Number.MAX_SAFE_INTEGER])
+    .reverse()
+    .limit(limit)
+    .toArray();
+  return rows;
+}
+
+export async function countTabGroupSnapshotsBatch(groupIds: string[]): Promise<Record<string, number>> {
+  const uniqueGroupIds = uniqueIds(groupIds);
+  const result: Record<string, number> = Object.fromEntries(uniqueGroupIds.map((groupId) => [groupId, 0]));
+  if (uniqueGroupIds.length === 0) return result;
+
+  const rows = await db.tabGroupSnapshots.where("groupId").anyOf(uniqueGroupIds).toArray();
+  for (const row of rows) {
+    result[row.groupId] = (result[row.groupId] ?? 0) + 1;
+  }
+  return result;
 }
 
 export async function deleteTabGroupSnapshot(snapshotId: string): Promise<void> {
+  const snapshot = await db.tabGroupSnapshots.get(snapshotId);
   await db.tabGroupSnapshots.delete(snapshotId);
+  if (snapshot) {
+    broadcastDbInvalidated({
+      scope: "group",
+      workspaceId: snapshot.workspaceId,
+      groupId: snapshot.groupId,
+    });
+  }
 }
 
 export async function restoreTabGroupFromSnapshot(params: {
@@ -3211,15 +3316,46 @@ export async function getWorkspaceStats(workspaceId: string): Promise<{
   groupCount: number;
   tabCount: number;
 }> {
-  const groups = await getTabGroupsForWorkspace(workspaceId);
-  let tabCount = 0;
+  return (await getWorkspaceStatsBatch([workspaceId]))[workspaceId] ?? { groupCount: 0, tabCount: 0 };
+}
 
+export async function getWorkspaceStatsBatch(workspaceIds: string[]): Promise<
+  Record<
+    string,
+    {
+      groupCount: number;
+      tabCount: number;
+    }
+  >
+> {
+  const uniqueWorkspaceIds = uniqueIds(workspaceIds);
+  const stats: Record<string, { groupCount: number; tabCount: number }> = Object.fromEntries(
+    uniqueWorkspaceIds.map((workspaceId) => [workspaceId, { groupCount: 0, tabCount: 0 }])
+  );
+  if (uniqueWorkspaceIds.length === 0) return stats;
+
+  const groups = await db.tabGroups.where("workspaceId").anyOf(uniqueWorkspaceIds).toArray();
+  const workspaceByGroupId = new Map<string, string>();
   for (const group of groups) {
-    const entries = await db.tabEntries.where("groupId").equals(group.id).count();
-    tabCount += entries;
+    workspaceByGroupId.set(group.id, group.workspaceId);
+    const workspaceStats = stats[group.workspaceId] ?? { groupCount: 0, tabCount: 0 };
+    workspaceStats.groupCount += 1;
+    stats[group.workspaceId] = workspaceStats;
   }
 
-  return { groupCount: groups.length, tabCount };
+  const groupIds = groups.map((group) => group.id);
+  if (groupIds.length > 0) {
+    const entries = await db.tabEntries.where("groupId").anyOf(groupIds).toArray();
+    for (const entry of entries) {
+      const workspaceId = workspaceByGroupId.get(entry.groupId);
+      if (!workspaceId) continue;
+      const workspaceStats = stats[workspaceId] ?? { groupCount: 0, tabCount: 0 };
+      workspaceStats.tabCount += 1;
+      stats[workspaceId] = workspaceStats;
+    }
+  }
+
+  return stats;
 }
 
 export function getMaterializerDebugState(): {

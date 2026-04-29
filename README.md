@@ -56,7 +56,7 @@ This creates a local `.worktree.env` file at the repo root with worktree-specifi
 
 ### Monorepo orchestration (Turbo)
 
-This repo uses **Turborepo** to orchestrate `dev`, `build`, and `typecheck` across workspaces with a local cache in `.turbo/` (remote caching is not configured).
+This repo uses **Turborepo** to orchestrate `dev`, `build`, and `typecheck` across workspaces with a local cache in `.turbo/`.
 
 ### Run worktree-safe dev commands
 
@@ -113,93 +113,6 @@ When you use the worktree scripts, values from `.worktree.env` are injected into
 pnpm worktree:env
 pnpm worktree:doctor
 ```
-
-## Worktree Workflow
-
-### Two worktrees side by side
-
-Example:
-
-```bash
-# Primary checkout
-cd /path/to/tabber
-pnpm worktree:init
-pnpm dev:worktree
-
-# Second linked worktree
-git worktree add ../tabber-feature feature/my-branch
-cd ../tabber-feature
-pnpm install
-pnpm worktree:init
-pnpm dev:worktree
-```
-
-The second worktree gets its own derived port pair, so both server and WXT dev processes can run at the same time without clashing on `localhost`.
-
-When Google Chrome is installed, `pnpm dev:extension` will auto-launch a Chrome profile with the extension loaded through WXT. The profile data is kept under `apps/extension/.wxt/chrome-data` so repeated runs stay isolated to the current worktree. If you prefer manual loading instead, you can still use the unpacked output in `apps/extension/.output/chrome-mv3-dev`.
-
-For sync testing on one machine, use:
-
-```bash
-pnpm dev:pair
-```
-
-That starts two paired WXT browser sessions from the same checkout and opens two isolated Chrome profiles, each with the extension loaded from the current worktree. Each session uses its own Chrome profile dir and its own WXT output dir, which keeps refreshes from clobbering the other profile’s dev build. Pair mode resets those two Chrome profile dirs at startup so you get a clean two-browser sync test instead of accumulated unpacked extensions from older runs. The pair launcher does not force `http://localhost:3001/dashboard.html`, so each profile starts as a clean browser window with the extension available and you can drive the workflow from the extension itself. This is the easiest way to simulate two separate devices or browser profiles locally.
-
-Fresh dev profiles also default to self-host mode using the current worktree server URL and generated token from `.worktree.env`, so `pnpm dev:pair` comes up ready to talk to the local sync server. Hosted sync is not wired up yet, so non-self-host mode will not sync across browsers.
-
-If you want an automation-friendly browser owner instead of WXT opening Chrome itself, use:
-
-```bash
-pnpm dev:pair:pw
-pnpm dev:worktree:pw
-```
-
-These commands still run the normal WXT dev build, but they disable WXT's browser startup and launch Playwright-owned persistent Chromium profiles with the unpacked MV3 extension loaded from the current worktree output. That gives local automation a higher-fidelity control surface than CDP-reattaching to a browser WXT already opened, while keeping isolated profile dirs and worktree-safe ports/token injection. The commands print each profile's dashboard URL once the MV3 service worker comes up.
-
-If you need to confirm the token and URL being used, run:
-
-```bash
-pnpm worktree:doctor
-```
-
-### Codex app local environments
-
-This repo includes a project-local Codex configuration in `.codex/environments/environment.toml`, based on OpenAI Codex app Local Environments. New Codex-created worktrees can use it to:
-
-- install dependencies
-- initialize `.worktree.env`
-- show the current worktree URLs and token
-
-The same setup also exposes project actions for:
-
-- `Init Worktree`
-- `Show Worktree Env`
-- `Doctor`
-- `Start Server`
-- `Start Extension`
-- `Start Sync Pair`
-- `Start Sync Pair (Playwright)`
-- `Start Dev`
-- `Start Dev (Playwright)`
-- `Typecheck`
-
-### VS Code tasks
-
-The committed `.vscode/tasks.json` exposes the same workflow through tasks:
-
-- `Worktree: Init`
-- `Worktree: Env`
-- `Worktree: Doctor`
-- `Dev: Server`
-- `Dev: Extension`
-- `Dev: Pair`
-- `Dev: Pair (Playwright)`
-- `Dev: Both`
-- `Dev: Both (Playwright)`
-- `Typecheck`
-
-The committed `.vscode/launch.json` also includes Playwright-backed launch entries for the pair and server+pair flows.
 
 ## License
 

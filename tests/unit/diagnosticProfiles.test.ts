@@ -704,42 +704,10 @@ describe("diagnosticProfiles", () => {
     expect(restored).toEqual(buildDiagnosticProfiles([rebuiltEvent]));
   });
 
-  it("rebuilds current-version retained profiles when stored status totals exceed samples", () => {
-    const rebuiltEvent = createEvent({
-      timestamp: 2_260,
-      durationMs: 16,
-    });
-
-    const restored = restoreDiagnosticProfiles({
-      events: [rebuiltEvent],
-      droppedEvents: 4,
-      storedProfiles: {
-        "reconcile.sync-window": {
-          profileKey: "reconcile.sync-window",
-          operation: "reconcile.sync-window",
-          samples: 3,
-          noOpCount: 0,
-          lastTimestamp: 2_260,
-          statuses: { success: 9, error: 1 },
-          durationMs: {
-            count: 3,
-            total: 48,
-            min: 12,
-            max: 20,
-            last: 16,
-            average: 16,
-          },
-        },
-      },
-      profileVersion: TABBER_DIAGNOSTIC_PROFILE_VERSION,
-      profileStateVersion: TABBER_DIAGNOSTIC_PROFILE_STATE_VERSION,
-      mode: "prefer-current-version",
-    });
-
-    expect(restored).toEqual(buildDiagnosticProfiles([rebuiltEvent]));
-  });
-
-  it("rebuilds current-version retained profiles when stored status totals fall short of samples", () => {
+  it.each([
+    ["exceed", { success: 9, error: 1 }],
+    ["fall short of", { success: 2 }],
+  ])("rebuilds current-version retained profiles when stored status totals %s samples", (_label, statuses) => {
     const rebuiltEvent = createEvent({
       timestamp: 2_280,
       durationMs: 14,
@@ -755,7 +723,7 @@ describe("diagnosticProfiles", () => {
           samples: 3,
           noOpCount: 0,
           lastTimestamp: 2_280,
-          statuses: { success: 2 },
+          statuses,
           durationMs: {
             count: 3,
             total: 42,

@@ -4,8 +4,9 @@ import websocket from "@fastify/websocket";
 import { healthRoutes } from "./routes/health";
 import { syncRoutes } from "./routes/sync";
 import { bootstrapRoutes } from "./routes/bootstrap";
+import { resolveServerHost } from "./config";
 
-const host = process.env.HOST || "0.0.0.0";
+const host = resolveServerHost(process.env.HOST);
 const port = parseInt(process.env.PORT || "3000", 10);
 
 async function main() {
@@ -31,4 +32,3 @@ async function main() {
 }
 
 main();
-

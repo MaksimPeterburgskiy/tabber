@@ -52,7 +52,9 @@ This creates a local `.worktree.env` file at the repo root with worktree-specifi
 - `VITE_TABBER_DEFAULT_SELF_HOST_SERVER_URL`
 - `VITE_TABBER_DEFAULT_SELF_HOST_AUTH_TOKEN`
 
-`slot 0` keeps the default `3000/3001` pair for the primary checkout. Linked worktrees derive a stable non-zero slot and get their own `PORT` and `WXT_DEV_PORT`, which avoids collisions when multiple worktrees are running at once.
+`slot 0` keeps the default `3000/3001` pair for the primary checkout. Linked worktrees derive a stable non-zero slot and get their own `PORT` and `WXT_DEV_PORT`, which avoids collisions when multiple worktrees are running at once. Each worktree gets a random sync token that is preserved in its ignored `.worktree.env` file across restarts.
+
+The worktree launchers inline this disposable token into local WXT development bundles so fresh profiles can connect without setup. Keep those development outputs local; do not reuse their token for a shared server or release build.
 
 ### Monorepo orchestration (Turbo)
 
@@ -102,7 +104,7 @@ Copy `apps/server/.env.example` to `apps/server/.env` if you want to run the
 server directly without the worktree scripts:
 
 ```
-HOST=0.0.0.0
+HOST=127.0.0.1
 PORT=3000
 TABBER_SYNC_TOKEN=change-me-to-a-long-random-string
 ```
@@ -113,6 +115,8 @@ When you use the worktree scripts, values from `.worktree.env` are injected into
 pnpm worktree:env
 pnpm worktree:doctor
 ```
+
+The server binds to loopback by default. If another machine must connect to a self-hosted development server, set `HOST=0.0.0.0` explicitly and use a strong token.
 
 ## License
 

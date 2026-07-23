@@ -26,6 +26,7 @@ import {
 } from "./yjs";
 import type { TabberDocUpdateCause } from "./yjs";
 import { broadcastDbInvalidated } from "./dbBroadcast";
+import { migrateLegacyWorktreeToken } from "./settingsMigration";
 import { profileExtensionDiagnosticStep, recordExtensionDiagnostic } from "./diagnostics";
 import {
   createWorkspaceMaterializeInvalidation,
@@ -291,12 +292,29 @@ async function readSettingsFromDb(): Promise<AppSettings> {
   const record = await db.meta.get(APP_SETTINGS_META_KEY);
   if (!record?.value) return DEFAULT_SETTINGS;
 
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(record.value) as unknown;
-    return sanitizeSettings({ ...DEFAULT_SETTINGS, ...(parsed as object) });
+    parsed = JSON.parse(record.value) as unknown;
   } catch {
     return DEFAULT_SETTINGS;
   }
+
+  const settings = sanitizeSettings({ ...DEFAULT_SETTINGS, ...(parsed as object) });
+  const migration = migrateLegacyWorktreeToken(settings, DEFAULT_SETTINGS);
+
+  if (migration.migrated) {
+    try {
+      await db.meta.put({
+        key: APP_SETTINGS_META_KEY,
+        value: JSON.stringify(migration.settings),
+        updatedAt: Date.now(),
+      });
+    } catch {
+      // Keep using the migrated token for this session even if persistence fails.
+    }
+  }
+
+  return migration.settings;
 }
 
 export async function getAppSettings(options?: { allowCache?: boolean }): Promise<AppSettings> {

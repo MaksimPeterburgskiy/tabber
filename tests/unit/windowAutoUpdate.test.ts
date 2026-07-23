@@ -284,6 +284,80 @@ describe("windowAutoUpdate diagnostics", () => {
     expect(testGlobal.browser.tabs.query).toHaveBeenCalledTimes(1);
   });
 
+  it("rejects an unsafe desired URL before mutating the browser window", async () => {
+    const db = {
+      tabMappings: {
+        where: vi.fn(() => ({
+          equals: vi.fn(() => ({
+            toArray: vi.fn(async () => []),
+          })),
+        })),
+      },
+    };
+
+    vi.doMock("../../apps/extension/src/lib/browserTabs", () => ({
+      getTabNavigationUrl: (tab: { url?: string; pendingUrl?: string }) => tab.pendingUrl ?? tab.url,
+    }));
+    vi.doMock("../../apps/extension/src/lib/db", () => ({
+      db,
+      getTabEntriesForGroup: vi.fn(async () => [
+        {
+          id: "entry-unsafe",
+          url: "data:text/html,<script>alert(1)</script>",
+          pinned: false,
+        },
+      ]),
+      getTabGroup: vi.fn(async () => ({
+        id: "group-1",
+        workspaceId: "workspace-1",
+      })),
+    }));
+    vi.doMock("../../apps/extension/src/lib/diagnostics", () => ({
+      profileExtensionDiagnosticStep: async (_event: Record<string, unknown>, run: () => Promise<unknown>) => run(),
+      recordExtensionDiagnostic: vi.fn(async () => undefined),
+    }));
+
+    const testGlobal = globalThis as typeof globalThis & {
+      browser: {
+        runtime: {
+          getURL: ReturnType<typeof vi.fn>;
+        };
+        tabs: {
+          create: ReturnType<typeof vi.fn>;
+          move: ReturnType<typeof vi.fn>;
+          query: ReturnType<typeof vi.fn>;
+          remove: ReturnType<typeof vi.fn>;
+          update: ReturnType<typeof vi.fn>;
+        };
+      };
+    };
+
+    testGlobal.browser = {
+      runtime: {
+        getURL: vi.fn((path = "") => `chrome-extension://tabber/${path}`),
+      },
+      tabs: {
+        create: vi.fn(async () => ({ id: 201 })),
+        move: vi.fn(async () => undefined),
+        query: vi.fn(async () => []),
+        remove: vi.fn(async () => undefined),
+        update: vi.fn(async () => ({ id: 101 })),
+      },
+    };
+
+    const { syncWindowFromTabGroup } = await import("../../apps/extension/src/lib/windowAutoUpdate");
+
+    await expect(syncWindowFromTabGroup(10, "group-1")).rejects.toThrow(
+      "Refusing to apply a tab group containing a non-HTTP(S) URL"
+    );
+
+    expect(testGlobal.browser.tabs.query).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.create).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.update).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.remove).not.toHaveBeenCalled();
+    expect(testGlobal.browser.tabs.move).not.toHaveBeenCalled();
+  });
+
   it("short-circuits a true no-op apply after planning", async () => {
     const recordedEvents: Array<Record<string, unknown>> = [];
     const desiredEntries = [

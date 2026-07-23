@@ -22,11 +22,21 @@ export function elapsedHighResMs(startedAtMs: number, endedAtMs: number = highRe
   return Math.max(endedAtMs - startedAtMs, 0);
 }
 
-export function normalizeUrl(rawUrl: string): string | null {
+export function isSyncableUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) return false;
+
   try {
     const url = new URL(rawUrl);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
-    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+export function normalizeUrl(rawUrl: string): string | null {
+  try {
+    if (!isSyncableUrl(rawUrl)) return null;
+    const url = new URL(rawUrl);
 
     url.hash = "";
     url.hostname = url.hostname.toLowerCase();

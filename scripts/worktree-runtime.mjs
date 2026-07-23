@@ -2,6 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -16,17 +17,27 @@ const DEFAULT_SERVER_PORT = 3000;
 const DEFAULT_WXT_PORT = 3001;
 const PORT_STEP = 10;
 const MAX_SLOT = 999;
+const ENV_LOCK_RETRY_MS = 20;
+const ENV_LOCK_STALE_MS = 30_000;
+const ENV_LOCK_TIMEOUT_MS = 5_000;
 
-export function ensureWorktreeEnv() {
-  const info = getCurrentWorktreeInfo();
-  const content = renderEnvFile(info);
-  const current = fs.existsSync(ENV_FILE) ? fs.readFileSync(ENV_FILE, "utf8") : null;
+export function ensureWorktreeEnv(options = {}) {
+  const envFile = options.envFile ?? ENV_FILE;
+  const releaseLock = acquireEnvFileLock(envFile);
 
-  if (current !== content) {
-    fs.writeFileSync(ENV_FILE, content, "utf8");
+  try {
+    const info = getCurrentWorktreeInfo(envFile);
+    const content = renderEnvFile(info);
+    const current = fs.existsSync(envFile) ? fs.readFileSync(envFile, "utf8") : null;
+
+    if (current !== content) {
+      fs.writeFileSync(envFile, content, { encoding: "utf8", mode: 0o600 });
+    }
+
+    return info;
+  } finally {
+    releaseLock();
   }
-
-  return info;
 }
 
 export function loadEnvFile(filePath = ENV_FILE) {
@@ -109,7 +120,7 @@ export function createPairRuntimePlan(options = {}) {
   };
 }
 
-export function getCurrentWorktreeInfo() {
+export function getCurrentWorktreeInfo(envFile = ENV_FILE) {
   const currentPath = fs.realpathSync(ROOT_DIR);
   const worktrees = getGitWorktrees();
   const slotMap = assignSlots(worktrees);
@@ -138,9 +149,82 @@ export function getCurrentWorktreeInfo() {
     worktreeName,
     serverPort,
     serverUrl,
-    syncToken: `tabber-dev-token-${slot}`,
+    syncToken: resolveSyncToken(readPersistedSyncToken(envFile)),
     wxtOrigin,
     wxtPort,
+  };
+}
+
+export function resolveSyncToken(existingToken) {
+  const token = typeof existingToken === "string" ? existingToken.trim() : "";
+  if (token && !/^tabber-dev-token-\d+$/.test(token)) {
+    return token;
+  }
+
+  return randomBytes(24).toString("base64url");
+}
+
+function readPersistedSyncToken(envFile) {
+  if (!fs.existsSync(envFile)) return undefined;
+
+  try {
+    return loadEnvFile(envFile).TABBER_SYNC_TOKEN;
+  } catch {
+    return undefined;
+  }
+}
+
+function acquireEnvFileLock(envFile) {
+  const lockFile = `${envFile}.lock`;
+  const deadline = Date.now() + ENV_LOCK_TIMEOUT_MS;
+  let descriptor;
+
+  while (descriptor === undefined) {
+    try {
+      const candidate = fs.openSync(lockFile, "wx", 0o600);
+      try {
+        fs.writeFileSync(candidate, String(process.pid), "utf8");
+        descriptor = candidate;
+      } catch (error) {
+        fs.closeSync(candidate);
+        fs.unlinkSync(lockFile);
+        throw error;
+      }
+    } catch (error) {
+      if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST") {
+        throw error;
+      }
+
+      try {
+        const lockAgeMs = Date.now() - fs.statSync(lockFile).mtimeMs;
+        if (lockAgeMs > ENV_LOCK_STALE_MS) {
+          fs.unlinkSync(lockFile);
+          continue;
+        }
+      } catch (statError) {
+        if (statError && typeof statError === "object" && "code" in statError && statError.code === "ENOENT") {
+          continue;
+        }
+        throw statError;
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for ${path.basename(lockFile)}`);
+      }
+
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ENV_LOCK_RETRY_MS);
+    }
+  }
+
+  return () => {
+    fs.closeSync(descriptor);
+    try {
+      fs.unlinkSync(lockFile);
+    } catch (error) {
+      if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT") {
+        throw error;
+      }
+    }
   };
 }
 

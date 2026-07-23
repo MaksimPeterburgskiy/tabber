@@ -35,7 +35,7 @@
       "program": "${workspaceFolder}/apps/server/src/index.ts",
       "envFile": "${workspaceFolder}/.worktree.env",
       "env": {
-        "HOST": "0.0.0.0"
+        "HOST": "127.0.0.1"
       },
       "console": "integratedTerminal",
       "skipFiles": [

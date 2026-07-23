@@ -14,6 +14,7 @@ apps/server/data/
 .env.local
 .env.*.local
 .worktree.env
+.worktree.env.lock
 
 # IDE
 .idea/

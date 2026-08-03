@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144" role="img" aria-labelledby="title desc">
+  <title id="title">Tabber</title>
+  <desc id="desc">Three layered browser tabs forming the letter T</desc>
+  <defs>
+    <linearGradient id="bg" x1="18" y1="14" x2="126" y2="132" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#60a5fa"/>
+      <stop offset=".52" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#4338ca"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="40" y1="36" x2="101" y2="110" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff" stop-opacity=".96"/>
+      <stop offset="1" stop-color="#dbeafe" stop-opacity=".78"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#172554" flood-opacity=".38"/>
+    </filter>
+  </defs>
+  <rect x="10" y="10" width="124" height="124" rx="31" fill="#090b12"/>
+  <rect x="13" y="13" width="118" height="118" rx="28" fill="url(#bg)" filter="url(#shadow)"/>
+  <path d="M35 43a9 9 0 0 1 9-9h57a9 9 0 0 1 9 9v11H35V43Z" fill="#bfdbfe" fill-opacity=".42"/>
+  <path d="M29 60a9 9 0 0 1 9-9h68a9 9 0 0 1 9 9v12H29V60Z" fill="#dbeafe" fill-opacity=".56"/>
+  <path d="M24 76a9 9 0 0 1 9-9h78a9 9 0 0 1 9 9v30a9 9 0 0 1-9 9H33a9 9 0 0 1-9-9V76Z" fill="#0b1020" fill-opacity=".72"/>
+  <path d="M44 80h56v10H77v21H67V90H44V80Z" fill="url(#shine)"/>
+  <circle cx="43" cy="60" r="3" fill="#fff" fill-opacity=".92"/>
+  <circle cx="54" cy="60" r="3" fill="#fff" fill-opacity=".62"/>
+  <circle cx="65" cy="60" r="3" fill="#fff" fill-opacity=".38"/>
+</svg>

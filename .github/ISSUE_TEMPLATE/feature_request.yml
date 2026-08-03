@@ -1,0 +1,49 @@
+name: Feature request
+description: Propose a focused improvement to Tabber.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What workflow is difficult or impossible today?
+      placeholder: Describe the user problem before the proposed interface.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Explain how you would like Tabber to behave.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Note current workarounds or other designs you considered.
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Area
+      options:
+        - Workspaces and tab groups
+        - Linked windows
+        - Snapshots and history
+        - Self-hosted sync
+        - Browser support
+        - Developer experience
+        - Documentation
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and pull requests for this idea.
+          required: true
+        - label: I understand that large changes should be discussed before implementation.
+          required: true

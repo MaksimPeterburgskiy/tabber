@@ -1,119 +1,196 @@
-# Tabber
+<p align="center">
+  <img src="./docs/assets/tabber-mark.svg" width="104" alt="Tabber logo" />
+</p>
 
-Tabber is a local-first browser extension for workspace and tab sync. The
-extension keeps the local IndexedDB state as the source of truth; the optional
-server acts as a sync relay for self-hosted development and testing.
+<h1 align="center">Tabber</h1>
 
-## Project Structure
+<p align="center">
+  <strong>Browser windows that remember where you left off.</strong>
+  <br />
+  Save tabs as live workspaces, restore them later, and optionally sync through a server you control.
+</p>
 
-```
-tabber/
-├── apps/
-│   ├── extension/           # Browser extension (Chrome + Firefox)
-│   └── server/              # Sync server (HTTP + WebSocket)
-├── packages/
-│   └── shared/              # Shared types, protocol, and helpers
-├── package.json             # Root workspace scripts
-├── pnpm-workspace.yaml      # Workspace definition
-└── tsconfig.base.json       # Shared TS config
-```
+<p align="center">
+  <a href="https://github.com/MaksimPeterburgskiy/tabber/actions/workflows/ci.yml"><img src="https://github.com/MaksimPeterburgskiy/tabber/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="MIT license" /></a>
+  <img src="https://img.shields.io/badge/status-early%20preview-f59e0b" alt="Early preview" />
+  <img src="https://img.shields.io/badge/data-local--first-22c55e" alt="Local-first" />
+</p>
 
-## Prerequisites
+<p align="center">
+  <a href="#what-tabber-does">Features</a> ·
+  <a href="#try-it-from-source">Try it</a> ·
+  <a href="#self-hosted-sync">Self-host</a> ·
+  <a href="#how-it-works">Architecture</a> ·
+  <a href="./CONTRIBUTING.md">Contributing</a>
+</p>
 
-- Node.js 22 LTS (or 20+)
-- pnpm (installed globally via `npm install -g pnpm`)
+![Tabber dashboard showing a workspace, saved tab group, restore points, and visit history](./docs/assets/tabber-dashboard.png)
 
-## Development
+Tabber turns a browser window into a reusable workspace. Save a session once, keep the window linked, and the saved group follows along as tabs open, close, move, navigate, or become pinned. The extension keeps its own local data in IndexedDB; self-hosted sync is optional.
 
-### Install dependencies
+> [!NOTE]
+> Tabber is an early source preview. There are no browser-store packages or hosted sync service yet, and automated browser coverage currently targets Chromium.
+
+## What Tabber does
+
+- **Workspaces and tab groups.** Organize projects, save the current window, reopen one group, or launch an entire workspace.
+- **Live linked windows.** Link a saved group to a browser window and let Tabber reconcile changes as you work.
+- **Restore points.** Create snapshots manually, on save, or at a configurable interval, then restore any snapshot into a new group.
+- **Workspace history.** Search recently visited pages inside each workspace and choose how long history is retained.
+- **Local-first storage.** Yjs documents and the dashboard's query model live in the extension's IndexedDB, so the core workflow does not depend on a server.
+- **Optional self-hosted sync.** Sync workspaces between browser profiles through the included Fastify and WebSocket server.
+
+### A typical workflow
+
+1. Create a workspace for a project or area of your life.
+2. Open the tabs you need and choose **Save Session**.
+3. Leave **Link this window** enabled. Tabber now keeps that group aligned with the live window.
+4. Open the group or the whole workspace later. If you need an older state, restore one of its snapshots.
+
+Linking a group into a non-empty window replaces the window's current tabs after a confirmation prompt. Tabber leaves its own dashboard tab open.
+
+## Try it from source
+
+You need Node.js 20 or newer and Corepack. The repository pins pnpm `10.26.2`.
 
 ```bash
+git clone https://github.com/MaksimPeterburgskiy/tabber.git
+cd tabber
+corepack enable
 pnpm install
-```
-
-### Initialize a worktree
-
-Run this in every fresh checkout or Git worktree:
-
-```bash
 pnpm worktree:init
-```
-
-This creates a local `.worktree.env` file at the repo root with worktree-specific values for:
-
-- `TABBER_WORKTREE_NAME`
-- `TABBER_WORKTREE_SLOT`
-- `PORT`
-- `WXT_DEV_PORT`
-- `WXT_DEV_ORIGIN`
-- `TABBER_SYNC_TOKEN`
-- `TABBER_SERVER_URL`
-- `VITE_TABBER_DEFAULT_SELF_HOST_MODE`
-- `VITE_TABBER_DEFAULT_SELF_HOST_SERVER_URL`
-- `VITE_TABBER_DEFAULT_SELF_HOST_AUTH_TOKEN`
-
-`slot 0` keeps the default `3000/3001` pair for the primary checkout. Linked worktrees derive a stable non-zero slot and get their own `PORT` and `WXT_DEV_PORT`, which avoids collisions when multiple worktrees are running at once.
-
-### Monorepo orchestration (Turbo)
-
-This repo uses **Turborepo** to orchestrate `dev`, `build`, and `typecheck` across workspaces with a local cache in `.turbo/`.
-
-### Run worktree-safe dev commands
-
-```bash
-pnpm dev:worktree
-```
-
-Use these worktree-aware entrypoints instead of raw `pnpm dev` when you want each checkout to keep its own ports and token:
-
-```bash
-pnpm dev:server
-pnpm dev:extension
-pnpm dev:pair
-pnpm dev:pair:pw
-pnpm dev:worktree
-pnpm dev:worktree:pw
-pnpm worktree:env
-pnpm worktree:doctor
-```
-
-### Load extension in Chrome
-
-1. Open `chrome://extensions`
-2. Enable Developer mode
-3. Click "Load unpacked"
-4. Select `apps/extension/.output/chrome-mv3`
-
-### Build
-
-```bash
 pnpm build
 ```
 
-### Typecheck
+To load the Chromium build:
+
+1. Open `chrome://extensions`.
+2. Enable **Developer mode**.
+3. Choose **Load unpacked**.
+4. Select `apps/extension/.output/chrome-mv3`.
+
+For a local development session with a Playwright-owned Chromium profile and the extension already loaded:
+
+```bash
+pnpm dev:worktree:pw
+```
+
+Tabber also has a Firefox build target:
+
+```bash
+pnpm --filter @tabber/extension build:firefox
+```
+
+Firefox builds are not part of the current end-to-end test matrix.
+
+## Self-hosted sync
+
+The extension works without a server. Run the included server when you want the same workspaces in multiple browser profiles.
+
+```bash
+cp apps/server/.env.example apps/server/.env
+# Replace TABBER_SYNC_TOKEN with a long random value, then:
+pnpm --filter @tabber/server dev
+```
+
+The default server listens on `http://localhost:3000`. In Tabber, open **Settings**, enable **Self-host mode**, enter the server URL and the same token, then use **Test connection**.
+
+For remote use:
+
+- put the server behind HTTPS so WebSocket traffic uses WSS;
+- always set `TABBER_SYNC_TOKEN` (authentication is disabled when it is absent);
+- back up the server's Yjs data directory; and
+- treat the relay as sensitive infrastructure because synced tab titles, URLs, history, and workspace names are not end-to-end encrypted.
+
+The server exposes a health check at `GET /healthz`, a state-vector bootstrap endpoint at `GET /bootstrap`, and live Yjs sync at `/sync/:docName`.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph A[Browser profile A]
+    A1[Tab and window events] --> A2[Yjs workspace documents]
+    A2 <--> A3[(IndexedDB)]
+    A2 --> A4[Dexie materializer]
+    A4 --> A5[Dashboard]
+  end
+
+  subgraph S[Optional self-hosted server]
+    S1[HTTP bootstrap]
+    S2[WebSocket relay]
+    S3[(Yjs checkpoints and update logs)]
+    S1 <--> S3
+    S2 <--> S3
+  end
+
+  subgraph B[Browser profile B]
+    B1[Yjs workspace documents] <--> B2[(IndexedDB)]
+    B1 --> B3[Dashboard and linked windows]
+  end
+
+  A2 <--> S1
+  A2 <--> S2
+  S1 <--> B1
+  S2 <--> B1
+```
+
+The extension is authoritative for its local state. Sync exchanges Yjs updates and the server persists relay state so another profile can bootstrap or reconnect; the dashboard continues to read and write locally.
+
+### Repository layout
+
+```text
+tabber/
+├── apps/
+│   ├── extension/   # WXT, React, Dexie, Yjs
+│   └── server/      # Fastify, WebSocket, Yjs persistence
+├── packages/
+│   └── shared/      # Shared entities, protocol helpers, diagnostics
+├── tests/
+│   ├── unit/        # Local state and reconciliation coverage
+│   └── e2e/         # Two-profile sync baselines
+└── scripts/         # Worktree-safe development runtime
+```
+
+The main stack is TypeScript, React 19, WXT, Tailwind CSS, Dexie, Yjs, Fastify, WebSocket, Vitest, and Playwright. Turborepo orchestrates workspace builds and type checks.
+
+## Development
+
+Initialize every fresh checkout or Git worktree before starting app processes:
+
+```bash
+pnpm install
+pnpm worktree:init
+pnpm worktree:doctor
+pnpm dev:worktree
+```
+
+Useful checks:
 
 ```bash
 pnpm typecheck
+pnpm build
+pnpm test:unit
+pnpm test:e2e
+pnpm test:sync-baselines
 ```
 
-## Server Configuration
+Use `pnpm dev:pair:pw` to run two isolated Chromium profiles against the same worktree server. Each worktree receives its own stable ports and development token, which makes parallel checkouts safe to run.
 
-Copy `apps/server/.env.example` to `apps/server/.env` if you want to run the
-server directly without the worktree scripts:
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for the full workflow and project conventions.
 
-```
-HOST=0.0.0.0
-PORT=3000
-TABBER_SYNC_TOKEN=change-me-to-a-long-random-string
-```
+## Permissions and data
 
-When you use the worktree scripts, values from `.worktree.env` are injected into the process and override the default port/token values for that worktree. You can inspect them with:
+Tabber requests `tabs`, `storage`, `unlimitedStorage`, `contextMenus`, `alarms`, and access to page URLs. Those permissions support session capture, linked-window reconciliation, local persistence, the dashboard shortcut, and background retries.
 
-```bash
-pnpm worktree:env
-pnpm worktree:doctor
-```
+By default, workspace data, tab URLs, titles, favicons, snapshots, and workspace history stay inside the extension's local storage. When self-host mode is enabled, that data is represented in Yjs updates and sent to the server you configured. Tabber does not currently provide end-to-end encryption.
+
+## Project status
+
+The core local workflow, linked-window reconciliation, snapshots, history, self-hosted sync, and two-profile convergence tests are implemented. The next public-facing milestones are packaged releases, browser-store distribution, broader browser coverage, and production deployment documentation for the sync server.
+
+Bug reports and focused pull requests are welcome. Please read [CONTRIBUTING.md](./CONTRIBUTING.md), and report vulnerabilities according to [SECURITY.md](./SECURITY.md).
 
 ## License
 
-MIT. See [LICENSE](./LICENSE).
+[MIT](./LICENSE) © Maksim Peterburgskiy

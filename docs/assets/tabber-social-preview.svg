@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">Tabber social preview</title>
+  <desc id="desc">Tabber logo and the message: browser windows that remember where you left off</desc>
+  <defs>
+    <linearGradient id="backdrop" x1="77" y1="27" x2="1189" y2="647" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#080b14"/>
+      <stop offset=".55" stop-color="#0d1325"/>
+      <stop offset="1" stop-color="#111b3f"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientTransform="translate(1050 90) rotate(137) scale(640 460)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3b82f6" stop-opacity=".34"/>
+      <stop offset="1" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="96" y1="106" x2="246" y2="251" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#60a5fa"/>
+      <stop offset=".55" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#4338ca"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="180%">
+      <feDropShadow dx="0" dy="18" stdDeviation="19" flood-color="#020617" flood-opacity=".58"/>
+    </filter>
+  </defs>
+
+  <rect width="1280" height="640" rx="28" fill="url(#backdrop)"/>
+  <rect width="1280" height="640" rx="28" fill="url(#glow)"/>
+  <path d="M0 520C290 450 397 613 687 550c256-56 334-211 593-169v259H0V520Z" fill="#2563eb" fill-opacity=".07"/>
+
+  <g transform="translate(74 73)" filter="url(#shadow)">
+    <rect width="142" height="142" rx="35" fill="url(#accent)"/>
+    <path d="M32 46a10 10 0 0 1 10-10h58a10 10 0 0 1 10 10v11H32V46Z" fill="#bfdbfe" fill-opacity=".4"/>
+    <path d="M25 63a10 10 0 0 1 10-10h72a10 10 0 0 1 10 10v13H25V63Z" fill="#dbeafe" fill-opacity=".56"/>
+    <path d="M19 81a10 10 0 0 1 10-10h84a10 10 0 0 1 10 10v33a10 10 0 0 1-10 10H29a10 10 0 0 1-10-10V81Z" fill="#080b16" fill-opacity=".72"/>
+    <path d="M42 86h58v11H77v23H66V97H42V86Z" fill="#eff6ff"/>
+    <circle cx="41" cy="63" r="3.2" fill="#fff" fill-opacity=".9"/>
+    <circle cx="53" cy="63" r="3.2" fill="#fff" fill-opacity=".58"/>
+    <circle cx="65" cy="63" r="3.2" fill="#fff" fill-opacity=".34"/>
+  </g>
+
+  <text x="244" y="137" fill="#f8fafc" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="68" font-weight="760" letter-spacing="-2">Tabber</text>
+  <text x="78" y="302" fill="#f8fafc" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="50" font-weight="680" letter-spacing="-1.4">Browser windows that remember</text>
+  <text x="78" y="362" fill="#f8fafc" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="50" font-weight="680" letter-spacing="-1.4">where you left off.</text>
+  <text x="80" y="418" fill="#94a3b8" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="25" font-weight="450">Local-first workspaces · live tab groups · optional self-hosted sync</text>
+
+  <g transform="translate(80 486)">
+    <rect width="153" height="46" rx="23" fill="#172033" stroke="#334155"/>
+    <circle cx="25" cy="23" r="6" fill="#22c55e"/>
+    <text x="43" y="30" fill="#dbeafe" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="600">Local-first</text>
+  </g>
+  <g transform="translate(249 486)">
+    <rect width="188" height="46" rx="23" fill="#172033" stroke="#334155"/>
+    <path d="M22 18h12v10H22zM28 13v20" fill="none" stroke="#60a5fa" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="48" y="30" fill="#dbeafe" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="600">Open source</text>
+  </g>
+
+  <g transform="translate(821 92)" filter="url(#shadow)">
+    <rect width="370" height="450" rx="24" fill="#111827" stroke="#334155"/>
+    <rect x="1" y="1" width="368" height="68" rx="23" fill="#171f30"/>
+    <circle cx="30" cy="34" r="12" fill="#2563eb"/>
+    <text x="53" y="31" fill="#f8fafc" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="16" font-weight="650">Product &amp; Engineering</text>
+    <text x="53" y="50" fill="#64748b" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12">3 saved groups · linked</text>
+    <g transform="translate(20 90)">
+      <rect width="330" height="90" rx="14" fill="#182235" stroke="#334155"/>
+      <circle cx="24" cy="25" r="5" fill="#22c55e"/>
+      <text x="40" y="31" fill="#f8fafc" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="650">Launch research</text>
+      <text x="20" y="59" fill="#94a3b8" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12">GitHub · Docs · Design brief · 8 tabs</text>
+      <rect x="246" y="18" width="64" height="28" rx="9" fill="#2563eb"/>
+      <text x="263" y="37" fill="#fff" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="650">Open</text>
+    </g>
+    <g transform="translate(20 194)">
+      <rect width="330" height="90" rx="14" fill="#151d2d" stroke="#273449"/>
+      <circle cx="24" cy="25" r="5" fill="#64748b"/>
+      <text x="40" y="31" fill="#e2e8f0" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="650">Implementation</text>
+      <text x="20" y="59" fill="#64748b" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12">Pull requests · local dev · 6 tabs</text>
+    </g>
+    <g transform="translate(20 308)">
+      <text x="0" y="16" fill="#94a3b8" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="650" letter-spacing="1">RECENT HISTORY</text>
+      <rect y="31" width="330" height="1" fill="#273449"/>
+      <text x="0" y="59" fill="#cbd5e1" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13">Local-first software principles</text>
+      <text x="268" y="59" fill="#64748b" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11">2m ago</text>
+      <text x="0" y="88" fill="#cbd5e1" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13">WXT documentation</text>
+      <text x="268" y="88" fill="#64748b" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11">8m ago</text>
+    </g>
+  </g>
+</svg>

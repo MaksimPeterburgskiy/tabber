@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a reproducible problem with the extension, server, or local development workflow.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Remove tokens, private URLs, and browsing data from logs and screenshots.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Browser extension
+        - Sync server
+        - Cross-profile sync
+        - Development tooling
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Describe the behavior you saw and what you expected instead.
+      placeholder: Include the smallest sequence of actions that reproduces the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Add commands, a minimal repository, or exact UI steps when possible.
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Tabber revision
+      description: Commit SHA or branch name.
+      placeholder: e.g. main at abc1234
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, browser and version, and Node.js version if relevant.
+      placeholder: macOS 15, Chrome 138, Node.js 22
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Paste sanitized output or attach images. Do not include tokens, private URLs, or browsing data.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues for the same problem.
+          required: true
+        - label: I removed secrets and private browsing data from this report.
+          required: true

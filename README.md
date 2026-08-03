@@ -69,9 +69,10 @@ To load the Chromium build:
 3. Choose **Load unpacked**.
 4. Select `apps/extension/.output/chrome-mv3`.
 
-For a local development session with a Playwright-owned Chromium profile and the extension already loaded:
+Install Playwright's matching Chromium build once, then start a local development session with the extension already loaded:
 
 ```bash
+pnpm exec playwright install chromium
 pnpm dev:worktree:pw
 ```
 
@@ -93,7 +94,7 @@ cp apps/server/.env.example apps/server/.env
 pnpm --filter @tabber/server dev
 ```
 
-The default server listens on `http://localhost:3000`. In Tabber, open **Settings**, enable **Self-host mode**, enter the server URL and the same token, then use **Test connection**.
+The default server listens on `http://localhost:3000`. In Tabber, open **Settings**, enable **Self-host mode**, enter the server URL and the same token, then use **Test connection** to check that the server is reachable. This check does not validate the token; authenticated bootstrap and sync requests use it when sync starts.
 
 For remote use:
 
@@ -173,6 +174,8 @@ pnpm test:unit
 pnpm test:e2e
 pnpm test:sync-baselines
 ```
+
+The Playwright-owned development and end-to-end commands require the one-time Chromium install shown in [Try it from source](#try-it-from-source).
 
 Use `pnpm dev:pair:pw` to run two isolated Chromium profiles against the same worktree server. Each worktree receives its own stable ports and development token, which makes parallel checkouts safe to run.
 

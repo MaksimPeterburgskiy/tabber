@@ -56,7 +56,6 @@ body:
     attributes:
       label: Logs or screenshots
       description: Paste sanitized output or attach images. Do not include tokens, private URLs, or browsing data.
-      render: shell
   - type: checkboxes
     id: checks
     attributes:

@@ -21,8 +21,7 @@
   <a href="#what-tabber-does">Features</a> ·
   <a href="#try-it-from-source">Try it</a> ·
   <a href="#self-hosted-sync">Self-host</a> ·
-  <a href="#how-it-works">Architecture</a> ·
-  <a href="./CONTRIBUTING.md">Contributing</a>
+  <a href="#how-it-works">Architecture</a>
 </p>
 
 ![Tabber dashboard showing a workspace, saved tab group, restore points, and visit history](./docs/assets/tabber-dashboard.png)
@@ -177,8 +176,6 @@ pnpm test:sync-baselines
 
 Use `pnpm dev:pair:pw` to run two isolated Chromium profiles against the same worktree server. Each worktree receives its own stable ports and development token, which makes parallel checkouts safe to run.
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for the full workflow and project conventions.
-
 ## Permissions and data
 
 Tabber requests `tabs`, `storage`, `unlimitedStorage`, `contextMenus`, `alarms`, and access to page URLs. Those permissions support session capture, linked-window reconciliation, local persistence, the dashboard shortcut, and background retries.
@@ -189,7 +186,7 @@ By default, workspace data, tab URLs, titles, favicons, snapshots, and workspace
 
 The core local workflow, linked-window reconciliation, snapshots, history, self-hosted sync, and two-profile convergence tests are implemented. The next public-facing milestones are packaged releases, browser-store distribution, broader browser coverage, and production deployment documentation for the sync server.
 
-Bug reports and focused pull requests are welcome. Please read [CONTRIBUTING.md](./CONTRIBUTING.md), and report vulnerabilities according to [SECURITY.md](./SECURITY.md).
+Bug reports and focused pull requests are welcome.
 
 ## License
 

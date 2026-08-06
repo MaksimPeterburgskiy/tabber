@@ -20,6 +20,35 @@ const PING_TIMEOUT_MS = 30_000;
 const ACTIVE_BOOTSTRAP_PERSISTED_ATTEMPTS = 2;
 const SERVER_LOAD_ORIGIN = Symbol("tabber:server-load");
 
+export interface YjsDocumentHealthStats {
+  docName: string;
+  active: boolean;
+  connections: number;
+  updateGeneration: number;
+  checkpointBytes: number;
+  updateLogBytes: number;
+  updateLogEntries: number;
+  checkpointAgeMs: number | null;
+  pendingPersist: boolean;
+  pendingCheckpoint: boolean;
+  finalizing: boolean;
+  lastBootstrapPayloadBytes: number | null;
+}
+
+export interface YjsActiveHealthStats {
+  activeDocuments: number;
+  connections: number;
+}
+
+export interface YjsHealthStats {
+  activeDocuments: number;
+  connections: number;
+  persistedDocuments: number;
+  updateLogBytes: number;
+  updateLogEntries: number;
+  documents?: YjsDocumentHealthStats[];
+}
+
 function docFilename(docName: string): string {
   return `${encodeURIComponent(docName)}.bin`;
 }
@@ -159,9 +188,79 @@ async function clearPersistedUpdateLog(docName: string): Promise<void> {
   await fs.writeFile(docLogPath(docName), new Uint8Array());
 }
 
+function docNameFromPersistedFilename(fileName: string): string | null {
+  try {
+    if (fileName.endsWith(".updates")) {
+      return decodeURIComponent(fileName.slice(0, -".updates".length));
+    }
+    if (fileName.endsWith(".bin")) {
+      return decodeURIComponent(fileName.slice(0, -".bin".length));
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function countUpdateLogEntriesFromBuffer(buffer: Uint8Array): number {
+  const source = Buffer.from(buffer);
+  let entries = 0;
+  let offset = 0;
+  while (offset + 4 <= source.length) {
+    const length = source.readUInt32BE(offset);
+    offset += 4;
+    if (offset + length > source.length) break;
+    entries += 1;
+    offset += length;
+  }
+  return entries;
+}
+
+async function statFileOrNull(filePath: string): Promise<{ size: number; mtimeMs: number } | null> {
+  try {
+    const stats = await fs.stat(filePath);
+    return { size: stats.size, mtimeMs: stats.mtimeMs };
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function listPersistedDocNames(): Promise<Set<string>> {
+  try {
+    const entries = await fs.readdir(YJS_DIR);
+    const names = new Set<string>();
+    for (const entry of entries) {
+      const docName = docNameFromPersistedFilename(entry);
+      if (docName) names.add(docName);
+    }
+    return names;
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
+      return new Set();
+    }
+    throw err;
+  }
+}
+
+async function countPersistedUpdateLogEntries(docName: string): Promise<number> {
+  try {
+    const buf = await fs.readFile(docLogPath(docName));
+    return countUpdateLogEntriesFromBuffer(new Uint8Array(buf));
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT") {
+      return 0;
+    }
+    throw err;
+  }
+}
+
 const persistTimers = new Map<string, NodeJS.Timeout>();
 const persistWrites = new Map<string, Promise<void>>();
 const finalizingDocs = new Map<string, Promise<void>>();
+const lastBootstrapPayloadBytes = new Map<string, number>();
 
 function enqueuePersistTask(docName: string, task: () => Promise<void>): Promise<void> {
   const previous = persistWrites.get(docName) ?? Promise.resolve();
@@ -681,10 +780,11 @@ export async function getLatestYjsUpdate(docName: string): Promise<Uint8Array | 
   if (active) {
     const persisted = await getActivePersistedYjsUpdate(active);
     if (persisted) {
+      lastBootstrapPayloadBytes.set(docName, persisted.length);
       return persisted;
     }
 
-    return profileServerDiagnosticStep(
+    const activeFallback = await profileServerDiagnosticStep(
       {
         operation: "bootstrap.load",
         profileKey: "bootstrap.load.active-doc-fallback",
@@ -703,16 +803,66 @@ export async function getLatestYjsUpdate(docName: string): Promise<Uint8Array | 
       },
       () => encodeDocState(active, "bootstrap-active-fallback")
     );
+    lastBootstrapPayloadBytes.set(docName, activeFallback.length);
+    return activeFallback;
   }
 
   await waitForDocFinalization(docName);
 
-  return getPersistedYjsUpdate(docName);
+  const persisted = await getPersistedYjsUpdate(docName);
+  lastBootstrapPayloadBytes.set(docName, persisted?.length ?? 0);
+  return persisted;
 }
 
-export function getYjsHealthStats(): { activeDocuments: number; connections: number } {
-  const activeDocuments = docs.size;
+export function getYjsActiveHealthStats(): YjsActiveHealthStats {
   let connections = 0;
   for (const doc of docs.values()) connections += doc.conns.size;
-  return { activeDocuments, connections };
+  return {
+    activeDocuments: docs.size,
+    connections,
+  };
+}
+
+export async function getYjsHealthStats(options: { includeDocuments?: boolean } = {}): Promise<YjsHealthStats> {
+  const persistedDocNames = await listPersistedDocNames();
+  const docNames = new Set([...persistedDocNames, ...docs.keys()]);
+  const now = Date.now();
+  const documents: YjsDocumentHealthStats[] = [];
+
+  for (const docName of docNames) {
+    const activeDoc = docs.get(docName);
+    const [checkpointStats, updateLogStats, updateLogEntries] = await Promise.all([
+      statFileOrNull(docPath(docName)),
+      statFileOrNull(docLogPath(docName)),
+      countPersistedUpdateLogEntries(docName),
+    ]);
+
+    documents.push({
+      docName,
+      active: !!activeDoc,
+      connections: activeDoc?.conns.size ?? 0,
+      updateGeneration: activeDoc?.updateGeneration ?? 0,
+      checkpointBytes: checkpointStats?.size ?? 0,
+      updateLogBytes: updateLogStats?.size ?? 0,
+      updateLogEntries,
+      checkpointAgeMs: checkpointStats ? Math.max(0, now - checkpointStats.mtimeMs) : null,
+      pendingPersist: persistWrites.has(docName),
+      pendingCheckpoint: persistTimers.has(docName),
+      finalizing: finalizingDocs.has(docName),
+      lastBootstrapPayloadBytes: lastBootstrapPayloadBytes.get(docName) ?? null,
+    });
+  }
+
+  documents.sort((left, right) => left.docName.localeCompare(right.docName));
+
+  const health: YjsHealthStats = {
+    activeDocuments: docs.size,
+    connections: documents.reduce((total, doc) => total + doc.connections, 0),
+    persistedDocuments: persistedDocNames.size,
+    updateLogBytes: documents.reduce((total, doc) => total + doc.updateLogBytes, 0),
+    updateLogEntries: documents.reduce((total, doc) => total + doc.updateLogEntries, 0),
+  };
+
+  if (options.includeDocuments) health.documents = documents;
+  return health;
 }

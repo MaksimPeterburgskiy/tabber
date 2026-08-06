@@ -1,4 +1,4 @@
-import { elapsedHighResMs, highResNowMs } from "@tabber/shared";
+import { elapsedHighResMs, highResNowMs, isSyncableUrl } from "@tabber/shared";
 import { getTabNavigationUrl } from "./browserTabs";
 import { db, getTabEntriesForGroup, getTabGroup } from "./db";
 import { profileExtensionDiagnosticStep, recordExtensionDiagnostic } from "./diagnostics";
@@ -13,27 +13,6 @@ const TAB_STRIP_EDIT_RETRY_DELAY_MS = 50;
 function isTabsCannotBeEditedError(error: unknown): boolean {
   const message = String(error);
   return message.includes("Tabs cannot be edited right now");
-}
-
-function isInternalUrl(url: string): boolean {
-  return (
-    url.startsWith("chrome://") ||
-    url.startsWith("chrome-extension://") ||
-    url.startsWith("about:") ||
-    url.startsWith("moz-extension://")
-  );
-}
-
-function isTabberExtensionUrl(url: string): boolean {
-  const base = browser.runtime.getURL("");
-  return url.startsWith(base);
-}
-
-function isSyncableUrl(url: string | undefined): boolean {
-  if (!url) return false;
-  if (isInternalUrl(url)) return false;
-  if (isTabberExtensionUrl(url)) return false;
-  return true;
 }
 
 function hasNavigationUrl(url: string | undefined): url is string {
@@ -147,6 +126,10 @@ async function removeTabsBestEffort(tabIds: number[]): Promise<BestEffortTabMuta
 type TabUpdateProperties = Parameters<typeof browser.tabs.update>[1];
 
 async function updateTabBestEffort(tabId: number, update: TabUpdateProperties): Promise<boolean> {
+  if (update.url !== undefined && !isSyncableUrl(update.url)) {
+    throw new Error("Refusing to navigate a tab to a non-HTTP(S) URL");
+  }
+
   try {
     await browser.tabs.update(tabId, update);
     return true;
@@ -191,6 +174,9 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
   if (!group) throw new Error(`Tab group not found: ${groupId}`);
 
   const desiredEntries = await getTabEntriesForGroup(groupId);
+  if (desiredEntries.some((entry) => !isSyncableUrl(entry.url))) {
+    throw new Error("Refusing to apply a tab group containing a non-HTTP(S) URL");
+  }
 
   const existingMappings = await profileExtensionDiagnosticStep(
     {
@@ -328,6 +314,9 @@ export async function syncWindowFromTabGroup(browserWindowId: number, groupId: s
         const chunk = plan.createEntries.slice(chunkStart, chunkStart + APPLY_CREATE_CHUNK_SIZE);
 
         for (const entry of chunk) {
+          if (!isSyncableUrl(entry.url)) {
+            throw new Error("Refusing to create a tab with a non-HTTP(S) URL");
+          }
           const created = await browser.tabs.create({
             windowId: browserWindowId,
             url: entry.url,

@@ -57,7 +57,7 @@ import { startTabberSyncOwnerLease } from "@/lib/syncOwner";
 import { cn } from "@/lib/utils";
 import { setTabberSyncConfig, setTabberSyncOwnerActive, tabberWsSyncBaseUrlFromServerBaseUrl } from "@/lib/yjs";
 import { SettingsPanel } from "./SettingsPanel";
-import type { TabEntry } from "@tabber/shared";
+import { isSyncableUrl, type TabEntry } from "@tabber/shared";
 
 const TEST_HOOKS_ENABLED = import.meta.env.VITE_TABBER_ENABLE_TEST_HOOKS === "1";
 
@@ -291,20 +291,11 @@ function AppContent() {
   async function getSyncableTabsForWindow(windowId: number): Promise<CurrentTab[]> {
     const tabs = await browser.tabs.query({ windowId });
     return tabs
-      .filter((tab) => tab.id !== undefined && tab.url)
-      .filter((tab) => {
-        const url = tab.url || "";
-        return (
-          !url.startsWith("chrome://") &&
-          !url.startsWith("chrome-extension://") &&
-          !url.startsWith("about:") &&
-          !url.startsWith("moz-extension://")
-        );
-      })
+      .filter((tab) => tab.id !== undefined && isSyncableUrl(tab.url))
       .map((tab) => ({
         id: tab.id!,
         title: tab.title || "Untitled",
-        url: tab.url || "",
+        url: tab.url!,
         favIconUrl: tab.favIconUrl,
         pinned: tab.pinned || false,
       }));

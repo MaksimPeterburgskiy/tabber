@@ -9,6 +9,7 @@ import type {
 import {
   elapsedHighResMs,
   highResNowMs,
+  isSyncableUrl,
   TABBER_YJS_ROOT_WORKSPACES_MAP_KEY,
   TABBER_YJS_WORKSPACE_GROUPS_MAP_KEY,
   TABBER_YJS_WORKSPACE_GROUP_TABS_MAP_KEY,
@@ -903,6 +904,7 @@ function buildDesiredTabEntriesForGroups(params: {
       const tabId = order[i];
       const tab = params.yTabs.get(tabId);
       if (!tab) continue;
+      if (!isSyncableUrl(tab.url)) continue;
       desiredTabs.push({
         id: tab.id,
         groupId: tab.groupId,
@@ -932,6 +934,7 @@ function buildDesiredTabEntryForTabId(params: {
   const order = params.yGroupTabsMap.get(tab.groupId)?.toArray() ?? [];
   const position = order.indexOf(params.tabId);
   if (position < 0) return null;
+  if (!isSyncableUrl(tab.url)) return null;
 
   return {
     id: tab.id,
@@ -1061,7 +1064,12 @@ async function materializeWorkspaceRowsOnce(
         yGroupTabsMap,
         groupIds: existingTargetGroupIds,
       });
-      const desiredTabIds = new Set(desiredTabs.map((tab) => tab.id));
+      const desiredTabIds = new Set(
+        existingTargetGroupIds.flatMap((groupId) => {
+          const order = yGroupTabsMap.get(groupId)?.toArray() ?? [];
+          return order.filter((tabId) => yTabs.has(tabId));
+        })
+      );
 
       if (desiredTabs.length > 0) {
         await db.tabEntries.bulkPut(desiredTabs);
@@ -1086,6 +1094,15 @@ async function materializeWorkspaceRowsOnce(
       const tabIdsToDelete: string[] = [];
 
       for (const tabId of targetTabEntryIds) {
+        const tab = yTabs.get(tabId);
+        const isOrderedTab =
+          !!tab &&
+          desiredGroupIds.has(tab.groupId) &&
+          (yGroupTabsMap.get(tab.groupId)?.toArray() ?? []).includes(tabId);
+        if (isOrderedTab && !isSyncableUrl(tab.url)) {
+          continue;
+        }
+
         const desiredTab = buildDesiredTabEntryForTabId({
           yTabs,
           yGroupTabsMap,
@@ -1660,24 +1677,6 @@ export async function setYjsMaterializerActive(active: boolean): Promise<void> {
   stopYjsMaterializer();
 }
 
-function isInternalUrl(url: string): boolean {
-  return (
-    url.startsWith("chrome://") ||
-    url.startsWith("chrome-extension://") ||
-    url.startsWith("about:") ||
-    url.startsWith("moz-extension://")
-  );
-}
-
-function isTabberExtensionUrl(url: string): boolean {
-  const base = browser.runtime.getURL("");
-  return url.startsWith(base);
-}
-
-function isSyncableTabUrl(url: string): boolean {
-  return !isInternalUrl(url) && !isTabberExtensionUrl(url);
-}
-
 async function incrementMetaCounter(key: string): Promise<number> {
   const { now } = await import("@tabber/shared");
   const timestamp = now();
@@ -1920,6 +1919,10 @@ export async function createTabEntry(
   title: string,
   options: Partial<Omit<TabEntry, "id" | "groupId" | "url" | "title" | "createdAt" | "updatedAt">> = {}
 ): Promise<TabEntry> {
+  if (!isSyncableUrl(url)) {
+    throw new Error("Refusing to store a tab entry with a non-HTTP(S) URL");
+  }
+
   const { generateId, now } = await import("@tabber/shared");
   const timestamp = now();
 
@@ -1992,6 +1995,10 @@ export async function updateTabEntry(
   id: string,
   updates: Partial<Omit<TabEntry, "id" | "createdAt">>
 ): Promise<void> {
+  if (updates.url !== undefined && !isSyncableUrl(updates.url)) {
+    throw new Error("Refusing to store a tab entry with a non-HTTP(S) URL");
+  }
+
   const { now } = await import("@tabber/shared");
   await ensureYjsStorageReady();
   const resolved = await findWorkspaceForTabEntryId(id);
@@ -2225,12 +2232,8 @@ export async function saveCurrentWindow(
     const browserTab = browserTabs[i];
     if (!browserTab.url) continue;
 
-    // Skip extension pages and other internal pages
     const url = browserTab.url;
-    if (url.startsWith("chrome://") || url.startsWith("chrome-extension://") || 
-        url.startsWith("about:") || url.startsWith("moz-extension://")) {
-      continue;
-    }
+    if (!isSyncableUrl(url)) continue;
 
     const tabEntry = await createTabEntry(group.id, url, browserTab.title || "Untitled", {
       favicon: browserTab.favIconUrl,
@@ -2318,7 +2321,7 @@ async function isWindowReusable(browserWindowId: number): Promise<boolean> {
   const tabs = await browser.tabs.query({ windowId: browserWindowId });
   const syncableTabs = tabs.filter((t) => {
     const url = getTabNavigationUrl(t);
-    return url ? isSyncableTabUrl(url) : false;
+    return isSyncableUrl(url);
   });
   return syncableTabs.length === 0;
 }
@@ -2333,6 +2336,9 @@ export async function openTabGroup(
   const tabEntries = await getTabEntriesForGroup(groupId);
   if (tabEntries.length === 0) {
     throw new Error("Tab group has no tabs");
+  }
+  if (tabEntries.some((entry) => !isSyncableUrl(entry.url))) {
+    throw new Error("Refusing to open a tab group containing a non-HTTP(S) URL");
   }
 
   const urls = tabEntries.map((t) => t.url);
@@ -2415,7 +2421,7 @@ export async function openTabGroup(
   const createdSyncableTabs = (browserTabs ?? [])
     .filter((t: Browser.tabs.Tab) => {
       const url = getTabNavigationUrl(t);
-      return url ? isSyncableTabUrl(url) : false;
+      return isSyncableUrl(url);
     })
     .sort((a: Browser.tabs.Tab, b: Browser.tabs.Tab) => (a.index ?? 0) - (b.index ?? 0))
     .slice(0, tabEntries.length);
@@ -2608,7 +2614,7 @@ export async function syncTabGroupFromWindow(browserWindowId: number, groupId: s
   const syncedTabs = browserTabs
     .filter((t) => {
       const url = getTabNavigationUrl(t);
-      return t.id !== undefined && !!url && isSyncableTabUrl(url);
+      return t.id !== undefined && isSyncableUrl(url);
     })
     .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 
@@ -3040,7 +3046,7 @@ async function getLiveReconcileBrowserTabsById(browserWindowId: number): Promise
   return new Map(
     liveTabs
       .map((tab) => getReconcileLiveBrowserTabSnapshot(tab))
-      .filter((tab): tab is ReconcileLiveBrowserTabSnapshot => tab !== null && isSyncableTabUrl(tab.url))
+      .filter((tab): tab is ReconcileLiveBrowserTabSnapshot => tab !== null && isSyncableUrl(tab.url))
       .map((tab) => [tab.browserTabId, tab] as const)
   );
 }
@@ -3063,7 +3069,7 @@ async function getBrowserTabPresenceById(browserTabIds: readonly number[]): Prom
         title: tab.title || "Untitled",
         favicon: tab.favIconUrl,
         pinned: tab.pinned ?? false,
-        hasSyncableUrl: !!url && isSyncableTabUrl(url),
+        hasSyncableUrl: isSyncableUrl(url),
       };
     } catch {
       return null;
@@ -3232,6 +3238,10 @@ export async function createTabGroupSnapshot(params: {
   if (!group) throw new Error(`Tab group not found: ${params.groupId}`);
 
   const tabEntries = await getTabEntriesForGroup(params.groupId);
+  if (tabEntries.some((entry) => !isSyncableUrl(entry.url))) {
+    throw new Error("Refusing to snapshot a tab group containing a non-HTTP(S) URL");
+  }
+
   const snapshot: TabGroupSnapshot = {
     id: generateId(),
     groupId: params.groupId,
@@ -3313,6 +3323,9 @@ export async function restoreTabGroupFromSnapshot(params: {
 }): Promise<TabGroupRecord> {
   const snapshot = await db.tabGroupSnapshots.get(params.snapshotId);
   if (!snapshot) throw new Error(`Snapshot not found: ${params.snapshotId}`);
+  if (snapshot.tabs.some((tab) => !isSyncableUrl(tab.url))) {
+    throw new Error("Refusing to restore a tab group snapshot containing a non-HTTP(S) URL");
+  }
 
   await ensureYjsStorageReady();
   const resolved = await findWorkspaceForGroupId(snapshot.groupId);

@@ -8,6 +8,7 @@ import {
   TABBER_YJS_WORKSPACE_TABS_MAP_KEY,
 } from "../../packages/shared/src/sync/yjs";
 import {
+  db,
   deleteTabGroup,
   getMaterializerDebugState,
   getSessionByBrowserWindowId,
@@ -16,6 +17,7 @@ import {
   getWorkspace,
   getTabMapping,
   getWindowMapping,
+  openTabGroup,
   resetExtensionLocalStateForTests,
   seedWorkspaceFixtureForTests,
   setSessionLinkedGroup,
@@ -337,6 +339,57 @@ describe("db incremental materializer", () => {
       incrementalPass: 1,
       fullPass: 0,
     });
+  });
+
+  it("keeps the last safe row when synced state supplies an unsafe URL", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Unsafe Remote URL",
+      groupCount: 1,
+      tabsPerGroup: 1,
+    });
+    const [groupId] = fixture.groupIds;
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const [tabBefore] = await getTabEntriesForGroup(groupId);
+    const { yTabs } = await getWorkspaceTypes(fixture.workspaceId);
+    const tabDoc = yTabs.get(tabBefore.id);
+    expect(tabDoc).toBeDefined();
+
+    const workspaceHandle = await getWorkspaceDocHandle(fixture.workspaceId);
+    workspaceHandle.doc.transact(() => {
+      yTabs.set(tabBefore.id, {
+        ...tabDoc!,
+        url: "data:text/html,<script>alert(1)</script>",
+        updatedAt: typeof tabDoc!.updatedAt === "number" ? tabDoc!.updatedAt + 1 : Date.now(),
+      });
+    });
+
+    await waitForMaterializerIdleForTests();
+
+    expect(await getTabEntriesForGroup(groupId)).toEqual([tabBefore]);
+  });
+
+  it("rejects an unsafe stored URL before opening a tab group", async () => {
+    const fixture = await seedWorkspaceFixtureForTests({
+      workspaceName: "Unsafe Stored URL",
+      groupCount: 1,
+      tabsPerGroup: 1,
+    });
+    const [groupId] = fixture.groupIds;
+
+    await setYjsMaterializerActive(true);
+    await waitForMaterializerIdleForTests();
+
+    const [tab] = await getTabEntriesForGroup(groupId);
+    await db.tabEntries.update(tab.id, {
+      url: "file:///tmp/payload.html",
+    });
+
+    await expect(openTabGroup(groupId)).rejects.toThrow(
+      "Refusing to open a tab group containing a non-HTTP(S) URL"
+    );
   });
 
   it("emits the same materialization id through runtime and broadcast notifications", async () => {

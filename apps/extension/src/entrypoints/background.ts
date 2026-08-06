@@ -1,7 +1,7 @@
 // Tabber Background Service Worker
 // Handles pinned tab management, session tracking, and linked-window auto-updating
 
-import { elapsedHighResMs, highResNowMs } from "@tabber/shared";
+import { elapsedHighResMs, highResNowMs, isSyncableUrl } from "@tabber/shared";
 import {
     applyTabGroupToWindow,
     createTabGroup,
@@ -370,21 +370,6 @@ async function removeTabsBestEffort(tabIds: number[]): Promise<void> {
 function isTabberTabUrl(url: string | undefined): boolean {
   if (!url) return false;
   return url.startsWith(browser.runtime.getURL(""));
-}
-
-// Check whether a URL is eligible to be included in the sync model/history.
-function isSyncableUrl(url: string | undefined): boolean {
-  if (!url) return false;
-  if (isTabberTabUrl(url)) return false;
-  if (
-    url.startsWith("chrome://") ||
-    url.startsWith("chrome-extension://") ||
-    url.startsWith("about:") ||
-    url.startsWith("moz-extension://")
-  ) {
-    return false;
-  }
-  return true;
 }
 
 type DetachedTabContext = {
